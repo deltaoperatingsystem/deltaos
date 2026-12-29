@@ -43,6 +43,10 @@ int proc_deliver_pending(struct thread *thread);
 //prepare thread->user_context before returning from a syscall
 void proc_prepare_syscall_return(struct thread *thread, intptr retval);
 
+//fast syscall return check: drains local BH queue and checks if slow iretq path is needed
+//returns 0 for fast sysret, 1 if event delivery needs user_context snapshot, 2 if event_returning
+int proc_prepare_fast_syscall_return(struct thread *thread);
+
 //used by long blocking kernel loops to notice Ctrl+C/terminate promptly
 int proc_current_should_abort_blocking(void);
 

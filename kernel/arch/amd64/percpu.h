@@ -75,12 +75,18 @@ typedef struct percpu {
 
     //TLB shootdown generation acked by this CPU (8-aligned for CAS)
     volatile uint64 tlb_gen;
-} percpu_t;
-_Static_assert(__alignof__(percpu_t) >= 8, "percpu must stay 8-aligned");
+    void *active_pagemap;
+} __attribute__((aligned(64))) percpu_t;
+_Static_assert(__alignof__(percpu_t) >= 64, "percpu must stay 64-byte cacheline aligned");
+_Static_assert(sizeof(percpu_t) % 64 == 0, "percpu size must be a multiple of cacheline size");
 _Static_assert(__builtin_offsetof(percpu_t, tlb_gen) % 8 == 0, "tlb_gen must stay 8-aligned for CAS");
 
 //get pointer to current CPU's per-CPU data
-percpu_t *percpu_get(void);
+static inline percpu_t *percpu_get(void) {
+    percpu_t *cpu;
+    __asm__ volatile ("mov %%gs:%c1, %0" : "=r"(cpu) : "i"(PERCPU_SELF));
+    return cpu;
+}
 
 //get percpu by CPU index
 percpu_t *percpu_get_by_index(uint32 index);

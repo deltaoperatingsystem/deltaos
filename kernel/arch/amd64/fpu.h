@@ -3,9 +3,9 @@
 
 #include <arch/types.h>
 
-#define ARCH_FPU_STATE_SIZE 512
+#define ARCH_FPU_STATE_SIZE 640
 
-typedef struct __attribute__((aligned(16))) arch_fpu_state {
+typedef struct __attribute__((aligned(64))) arch_fpu_state {
     uint8 bytes[ARCH_FPU_STATE_SIZE];
 } arch_fpu_state_t;
 

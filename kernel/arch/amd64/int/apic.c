@@ -25,8 +25,8 @@ void apic_write(uint32 reg, uint32 val) {
         wrmsr(MSR_X2APIC_BASE + (reg >> 4), val);
     } else if (apic_base_virt) {
         apic_base_virt[reg / 4] = val;
-        //memory barrier to ensure write is visible on real hardware
-        __asm__ volatile ("mfence" ::: "memory");
+        //xAPIC MMIO is UC; compiler barrier prevents reordering without mfence overhead
+        __asm__ volatile ("" ::: "memory");
     }
 }
 
@@ -44,15 +44,22 @@ bool apic_is_supported(void) {
     return (edx & (1 << 9)) != 0;
 }
 
-uint32 apic_get_id(void) {
-    percpu_t *cpu = percpu_get();
-    if (!apic_available && cpu) {
-        return cpu->apic_id;
-    }
+static uint32 apic_read_hw_id(void) {
     if (x2apic_enabled) {
         return apic_read(APIC_ID);
     }
     return (apic_read(APIC_ID) >> 24) & 0xFF;
+}
+
+uint32 apic_get_id(void) {
+    percpu_t *cpu = percpu_get();
+    if (cpu) {
+        return cpu->apic_id;
+    }
+    if (!apic_available) {
+        return 0;
+    }
+    return apic_read_hw_id();
 }
 
 void apic_set_force_pic(bool force) {
@@ -124,9 +131,15 @@ bool apic_init(void) {
         return false;
     }
 
+    uint32 bsp_hw_id = apic_read_hw_id();
+    percpu_t *bsp = percpu_get();
+    if (bsp) {
+        bsp->apic_id = bsp_hw_id;
+    }
+
     uint32 ver = apic_read(APIC_VERSION);
     printf("[apic] Initialized (Phys: 0x%lx, ID: %u, x2APIC: %d, Ver: 0x%x)\n", 
-           apic_base_phys, apic_get_id(), x2apic_enabled, ver & 0xFF);
+           apic_base_phys, bsp_hw_id, x2apic_enabled, ver & 0xFF);
     serial_write("[apic] Local APIC enabled\n");
     apic_available = true;
     
@@ -236,40 +249,49 @@ void apic_send_startup_ipi(uint32 apic_id, uint8 vector) {
 }
 
 void apic_timer_init(uint32 hz) {
-    if (!apic_available) return;
+    if (!apic_available || hz == 0) return;
 
-    printf("[apic] Calibrating timer for cpu %d...\n", arch_cpu_index());
+    static uint32 calibrated_10ms_ticks = 0;
+    uint32 delta = __atomic_load_n(&calibrated_10ms_ticks, __ATOMIC_ACQUIRE);
 
-    //tell APIC timer to use divider 16
-    apic_write(APIC_TIMER_DCR, 0x03);
+    if (delta == 0) {
+        printf("[apic] Calibrating timer for cpu %d...\n", arch_cpu_index());
 
-    //prepare PIT to count down 10ms (100 Hz signal)
-    //mode 0: interrupt on terminal count
-    outb(0x43, 0x30); 
-    outb(0x40, 0x9B); //low byte of 11931
-    outb(0x40, 0x2E); //high byte of 11931
+        //tell APIC timer to use divider 16
+        apic_write(APIC_TIMER_DCR, 0x03);
 
-    //start APIC timer counting down from max
-    apic_write(APIC_TIMER_ICR, 0xFFFFFFFF);
+        //prepare PIT to count down 10ms (100 Hz signal)
+        //mode 0: interrupt on terminal count
+        outb(0x43, 0x30);
+        outb(0x40, 0x9B); //low byte of 11931
+        outb(0x40, 0x2E); //high byte of 11931
 
-    //poll PIT until it wraps/hits 0
-    uint8 lo, hi;
-    uint16 count;
-    do {
-        outb(0x43, 0x00); //latch counter
-        lo = inb(0x40);
-        hi = inb(0x40);
-        count = (uint16)lo | ((uint16)hi << 8);
-    } while (count > 10); //wait until it's almost zero
+        //start APIC timer counting down from max
+        apic_write(APIC_TIMER_ICR, 0xFFFFFFFF);
 
-    //read APIC timer remaining count
-    uint32 delta = 0xFFFFFFFF - apic_read(APIC_TIMER_CCR);
+        //poll PIT until it wraps/hits 0
+        uint8 lo, hi;
+        uint16 count;
+        do {
+            outb(0x43, 0x00); //latch counter
+            lo = inb(0x40);
+            hi = inb(0x40);
+            count = (uint16)lo | ((uint16)hi << 8);
+        } while (count > 10); //wait until it's almost zero
+
+        //read APIC timer remaining count
+        delta = 0xFFFFFFFF - apic_read(APIC_TIMER_CCR);
+        __atomic_store_n(&calibrated_10ms_ticks, delta, __ATOMIC_RELEASE);
+    }
+
+    uint32 icr = (uint32)(((uint64)delta * 100ULL) / hz);
+    if (icr == 0) icr = 1;
 
     //setup periodic timer
     //vector 32 is IRQ 0 handler in DeltaOS
     apic_write(APIC_LVT_TIMER, 32 | (1 << 17)); //periodic mode, vector 32
     apic_write(APIC_TIMER_DCR, 0x03); //divide by 16
-    apic_write(APIC_TIMER_ICR, (delta * 100) / hz); //ticks_per_10ms * 100 = per second
+    apic_write(APIC_TIMER_ICR, icr); //ticks_per_10ms * 100 = per second
 
-    printf("[apic] timer periodic @ %u Hz (ticks per int: %u)\n", hz, (delta * 100) / hz);
+    printf("[apic] timer periodic @ %u Hz (ticks per int: %u)\n", hz, icr);
 }
