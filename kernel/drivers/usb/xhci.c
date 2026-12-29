@@ -47,7 +47,7 @@ static void xhci_process_events(xhci_ctrl_t *c);
 static void xhci_process_disconnects(xhci_ctrl_t *c);
 static uint32 xhci_poll_pending_hid(xhci_ctrl_t *c);
 static void xhci_recover_hid_endpoints(xhci_ctrl_t *c);
-static void xhci_queue_intr(xhci_ctrl_t *c, xhci_device_t *dev);
+static void xhci_queue_intr(xhci_ctrl_t *c, xhci_device_t *dev, uint8 hid_idx);
 static int xhci_claim_bios_ownership(xhci_ctrl_t *c, uint32 hccparams1);
 static void xhci_decode_supported_protocols(xhci_ctrl_t *c, uint32 hccparams1);
 static void xhci_intel_route_ports_to_xhci(xhci_ctrl_t *c);
@@ -108,6 +108,11 @@ static inline void db_write(xhci_ctrl_t *c, uint8 slot, uint8 target) {
 static inline void db_ring(xhci_ctrl_t *c, uint8 slot, uint8 target) {
     arch_wmb();
     db_write(c, slot, target);
+}
+
+//strip RW1CS (PED), reset triggers (PR/WPR), and W1C bits before PORTSC RMW
+static inline uint32 xhci_portsc_neutral(uint32 portsc) {
+    return portsc & ~(PORTSC_PED | PORTSC_PR | PORTSC_WPR | PORTSC_W1C_MASK);
 }
 
 //context field accessors (handles 32 vs 64 byte context entries)
@@ -368,7 +373,7 @@ static int xhci_enable_msix(xhci_ctrl_t *c) {
 
     //walk the PCI capability list looking for MSI-X (cap ID 0x11)
     uint8 ptr = pci_config_read(pci->bus, pci->dev, pci->func, 0x34, 1);
-    while (ptr) {
+    for (uint32 i = 0; ptr && i < 64; i++) {
         uint8 id = pci_config_read(pci->bus, pci->dev, pci->func, ptr, 1);
         if (id == PCI_CAP_MSIX) {
             c->msix_cap = ptr;
@@ -378,14 +383,20 @@ static int xhci_enable_msix(xhci_ctrl_t *c) {
     }
     if (!c->msix_cap) return -1;
 
-    //MSI-X table: cap+4 → [BIR:2:0] = BAR index, [31:3] = table offset
+    //MSI-X table: cap+4 -> [BIR:2:0] = BAR index, [31:3] = table offset
     uint32 tbl_info = pci_config_read(pci->bus, pci->dev, pci->func, c->msix_cap + 4, 4);
-    uint8  bir    = tbl_info & 0x7;
-    uint32 offset = tbl_info & ~0x7U;
+    uint8  bir      = tbl_info & 0x7;
+    uint32 offset   = tbl_info & ~0x7U;
+    if (bir >= 6 || pci->bar[bir].addr == 0) return -1;
 
-    uint64 tbl_phys = pci->bar[bir].addr + offset;
-    c->msix_table   = (xhci_msix_entry_t *)P2V(tbl_phys);
-    vmm_kernel_map((uintptr)c->msix_table, tbl_phys, 1, MMU_FLAG_WRITE | MMU_FLAG_NOCACHE);
+    uint64 tbl_phys  = pci->bar[bir].addr + offset;
+    uint64 map_phys  = tbl_phys & ~((uint64)PAGE_SIZE - 1ULL);
+    uint32 map_pages = (uint32)(((tbl_phys + sizeof(xhci_msix_entry_t) - map_phys) +
+                                 PAGE_SIZE - 1ULL) / PAGE_SIZE);
+    if (map_pages == 0) map_pages = 1;
+    vmm_kernel_map((uintptr)P2V(map_phys), map_phys, map_pages,
+                   MMU_FLAG_WRITE | MMU_FLAG_NOCACHE);
+    c->msix_table = (xhci_msix_entry_t *)P2V(tbl_phys);
 
     //compose MSI message
     irq_msi_msg_t msg;
@@ -394,11 +405,13 @@ static int xhci_enable_msix(xhci_ctrl_t *c) {
     c->msix_table[0].msg_addr_lo = msg.addr_lo;
     c->msix_table[0].msg_addr_hi = msg.addr_hi;
     c->msix_table[0].msg_data    = msg.data;
-    c->msix_table[0].vector_ctrl = 0; //unmask
+    c->msix_table[0].vector_ctrl = 0; //unmask vector 0
+    arch_wmb();
 
-    //enable MSI-X in the capability (bit 15 of message control)
-    uint16 msgctl = pci_config_read(pci->bus, pci->dev, pci->func, c->msix_cap + 2, 2);
-    pci_config_write(pci->bus, pci->dev, pci->func, c->msix_cap + 2, 2, msgctl | (1 << 15));
+    //enable MSI-X (bit 15) and clear Function Mask (bit 14)
+    uint16 msgctl = (uint16)pci_config_read(pci->bus, pci->dev, pci->func, c->msix_cap + 2, 2);
+    msgctl = (uint16)((msgctl | (1U << 15)) & ~(1U << 14));
+    pci_config_write(pci->bus, pci->dev, pci->func, c->msix_cap + 2, 2, msgctl);
 
     printf("[xhci] MSI-X enabled (vector 0x%02X)\n", XHCI_MSI_VECTOR);
     return 0;
@@ -410,7 +423,7 @@ static int xhci_enable_msi(xhci_ctrl_t *c) {
 
     uint8 ptr = pci_config_read(pci->bus, pci->dev, pci->func, 0x34, 1);
     uint8 msi_cap = 0;
-    while (ptr) {
+    for (uint32 i = 0; ptr && i < 64; i++) {
         uint8 id = pci_config_read(pci->bus, pci->dev, pci->func, ptr, 1);
         if (id == 0x05) { //PCI_CAP_MSI
             msi_cap = ptr;
@@ -423,19 +436,27 @@ static int xhci_enable_msi(xhci_ctrl_t *c) {
     irq_msi_msg_t msg;
     if (irq_compose_msi(XHCI_MSI_VECTOR, &msg) < 0) return -1;
 
-    uint16 msgctl = pci_config_read(pci->bus, pci->dev, pci->func, msi_cap + 2, 2);
-    bool is_64bit = (msgctl & (1 << 7)) != 0;
+    uint16 msgctl   = (uint16)pci_config_read(pci->bus, pci->dev, pci->func, msi_cap + 2, 2);
+    bool   is_64bit = (msgctl & (1U << 7)) != 0;
+    bool   has_pvm  = (msgctl & (1U << 8)) != 0;
 
     pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 4, 4, msg.addr_lo);
     if (is_64bit) {
         pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 8, 4, msg.addr_hi);
         pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 12, 2, msg.data);
+        if (has_pvm) {
+            pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 16, 4, 0);
+        }
     } else {
         pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 8, 2, msg.data);
+        if (has_pvm) {
+            pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 12, 4, 0);
+        }
     }
 
-    //enable MSI (bit 0)
-    pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 2, 2, msgctl | 1);
+    //program single vector (MME [6:4] = 0) and enable MSI (bit 0)
+    msgctl = (uint16)((msgctl & ~(0x7U << 4)) | 1U);
+    pci_config_write(pci->bus, pci->dev, pci->func, msi_cap + 2, 2, msgctl);
 
     printf("[xhci] MSI enabled (vector 0x%02X)\n", XHCI_MSI_VECTOR);
     return 0;
@@ -569,15 +590,32 @@ static void xhci_intel_route_ports_to_xhci(xhci_ctrl_t *c) {
 
 //wait for a command completion event
 static int xhci_wait_cmd(xhci_ctrl_t *c) {
-    //poll
-    for (uint32 elapsed = 0; elapsed < 1000; elapsed++) {
-        if (c->cmd_done) goto done;
+    //short DMA-ring poll avoids sleep/wakeup overhead for fast completions
+    for (int i = 0; i < 64; i++) {
+        if (__atomic_load_n(&c->cmd_done, __ATOMIC_ACQUIRE)) goto done;
         xhci_poll_pending_hid(c);
-        if (c->cmd_done) goto done;
+        if (__atomic_load_n(&c->cmd_done, __ATOMIC_ACQUIRE)) goto done;
+        arch_pause();
+    }
+
+    if (!c->event_polling) {
+        irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
+        while (!__atomic_load_n(&c->cmd_done, __ATOMIC_ACQUIRE)) {
+            thread_sleep_locked_irq(&c->cmd_wq, &c->evt_lock, &fl);
+        }
+        xhci_ack_events(c);
+        spinlock_irq_release(&c->evt_lock, fl);
+        return c->cmd_cc;
+    }
+
+    //polling fallback for controllers without usable MSI/MSI-X
+    for (uint32 elapsed = 0; elapsed < 1000; elapsed++) {
+        if (__atomic_load_n(&c->cmd_done, __ATOMIC_ACQUIRE)) goto done;
+        xhci_poll_pending_hid(c);
+        if (__atomic_load_n(&c->cmd_done, __ATOMIC_ACQUIRE)) goto done;
         sleep(1);
     }
 
-    //timed out - still do the MMIO housekeeping and report failure
     {
         irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
         xhci_ack_events(c);
@@ -595,10 +633,27 @@ done:
 
 //wait for a control transfer (EP0) to complete
 static int xhci_wait_ctrl_xfer(xhci_ctrl_t *c, xhci_device_t *dev) {
-    for (uint32 elapsed = 0; elapsed < 1000; elapsed++) {
-        if (dev->ctrl_done) goto done;
+    for (int i = 0; i < 64; i++) {
+        if (__atomic_load_n(&dev->ctrl_done, __ATOMIC_ACQUIRE)) goto done;
         xhci_poll_pending_hid(c);
-        if (dev->ctrl_done) goto done;
+        if (__atomic_load_n(&dev->ctrl_done, __ATOMIC_ACQUIRE)) goto done;
+        arch_pause();
+    }
+
+    if (!c->event_polling) {
+        irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
+        while (!__atomic_load_n(&dev->ctrl_done, __ATOMIC_ACQUIRE)) {
+            thread_sleep_locked_irq(&dev->ctrl_wq, &c->evt_lock, &fl);
+        }
+        xhci_ack_events(c);
+        spinlock_irq_release(&c->evt_lock, fl);
+        return dev->ctrl_cc;
+    }
+
+    for (uint32 elapsed = 0; elapsed < 1000; elapsed++) {
+        if (__atomic_load_n(&dev->ctrl_done, __ATOMIC_ACQUIRE)) goto done;
+        xhci_poll_pending_hid(c);
+        if (__atomic_load_n(&dev->ctrl_done, __ATOMIC_ACQUIRE)) goto done;
         sleep(1);
     }
 
@@ -718,11 +773,12 @@ static int cmd_reset_ep(xhci_ctrl_t *c, uint8 slot, uint8 dci) {
     return xhci_wait_cmd(c);
 }
 
-static int cmd_set_tr_deq(xhci_ctrl_t *c, uint8 slot, uint8 dci, uintptr tr_deq_phys) {
+static int cmd_set_tr_deq(xhci_ctrl_t *c, uint8 slot, uint8 dci,
+                          uintptr tr_deq_phys, uint8 dcs) {
     irq_state_t fl = spinlock_irq_acquire(&c->cmd_lock);
     c->cmd_done = 0;  //cleared under lock before enqueue
 
-    uint64 param = ((uint64)tr_deq_phys & ~0xFULL) | 1U;  //DCS=1
+    uint64 param = ((uint64)tr_deq_phys & ~0xFULL) | (uint64)(dcs & 1U);
     uint32 ctrl = (TRB_TYPE_SET_TRDEQ << TRB_TYPE_SHIFT)
                 | ((uint32)dci << TRB_EP_SHIFT)
                 | ((uint32)slot << TRB_SLOT_SHIFT);
@@ -778,7 +834,15 @@ static int xhci_ctrl_xfer(xhci_ctrl_t *c, xhci_device_t *dev,
     //ring doorbell for slot 'slot_id', endpoint DCI 1 (target = 1)
     db_ring(c, dev->slot_id, DCI_EP0);
 
-    return xhci_wait_ctrl_xfer(c, dev);
+    int cc = xhci_wait_ctrl_xfer(c, dev);
+    if (cc == TRB_CC_STALL || cc == TRB_CC_USB_XACT_ERR ||
+        cc == TRB_CC_BABBLE || cc == TRB_CC_TRB_ERR) {
+        //EP0 entered Halted state; reset endpoint and advance dequeue past failed TRBs
+        (void)cmd_reset_ep(c, dev->slot_id, DCI_EP0);
+        uintptr deq_phys = ring->phys + ring->enq * sizeof(xhci_trb_t);
+        (void)cmd_set_tr_deq(c, dev->slot_id, DCI_EP0, deq_phys, ring->pcs);
+    }
+    return cc;
 }
 
 //convenience wrapper: get a descriptor
@@ -849,19 +913,23 @@ static int xhci_hid_set_idle(xhci_ctrl_t *c, xhci_device_t *dev,
 
 //queue one normal TRB on a HID interrupt IN endpoint
 //when the transfer completes the HC writes a transfer event which
-//xhci_process_events() will pick up and dispatch to hid_report_received()
-static void xhci_queue_intr(xhci_ctrl_t *c, xhci_device_t *dev) {
-    if (!dev || !dev->is_hid || dev->hid_ep_dci == 0) return;
-    if (dev->hid_recovering) return;
-    if (dev->hid_intr_queued) return;
+//xhci_process_events() will pick up and dispatch to hid_state_report_received()
+static void xhci_queue_intr(xhci_ctrl_t *c, xhci_device_t *dev, uint8 hid_idx) {
+    if (!dev || !dev->is_hid || hid_idx >= dev->hid_ep_count) return;
+    xhci_hid_ep_t *hep = &dev->hid_eps[hid_idx];
+    if (!hep->active || hep->ep_dci == 0) return;
+    if (hep->recovering || hep->intr_queued) return;
 
-    xhci_ring_t *ring = &dev->ep_ring[dev->hid_ep_dci - 1];
+    uint16 xfer_len = hep->ep_mps;
+    if (xfer_len == 0) xfer_len = 8;
+    if (xfer_len > PAGE_SIZE) xfer_len = PAGE_SIZE;
+
+    xhci_ring_t *ring = &dev->ep_ring[hep->ep_dci - 1];
     uint32 ctrl = ((uint32)TRB_TYPE_NORMAL << TRB_TYPE_SHIFT)
                 | TRB_IOC | TRB_ISP;
-    ring_enqueue(ring, (uint64)(uintptr)dev->hid_buf_phys,
-                 dev->hid_ep_mps, ctrl);
-    db_ring(c, dev->slot_id, dev->hid_ep_dci);
-    dev->hid_intr_queued = true;
+    ring_enqueue(ring, (uint64)(uintptr)hep->buf_phys, xfer_len, ctrl);
+    db_ring(c, dev->slot_id, hep->ep_dci);
+    hep->intr_queued = true;
 }
 
 //input context helpers
@@ -927,37 +995,24 @@ static void build_eval_mps_ctx(xhci_ctrl_t *c, xhci_device_t *dev, void *in_ctx)
     ctx_wr(ep0, 4, 8);
 }
 
-//build the configure endpoint context for a HID interrupt IN endpoint
-static void build_config_hid_ctx(xhci_ctrl_t *c, xhci_device_t *dev,
-                                  void *in_ctx, uint8 dci, uint8 hid_proto,
-                                  uint16 mps, uint8 interval) {
+static void fill_hid_ep_ctx(xhci_ctrl_t *c, xhci_device_t *dev,
+                            void *in_ctx, uint8 dci, uint8 hid_proto,
+                            uint16 mps, uint8 interval) {
     uint8 cs = c->ctx_size;
-
-    uint32 *icc = ctx_block(in_ctx, cs, 0);
-    ctx_wr(icc, 0, 0);
-    //add slot (bit 0) + the endpoint DCI (bit dci)
-    ctx_wr(icc, 1, (1U << 0) | (1U << dci));
-
-    //update slot context - context entries must cover highest DCI
-    uint32 *slot = ctx_block(in_ctx, cs, 1);
-    ctx_wr(slot, 0, ((uint32)dev->speed << 20) | ((uint32)dci << 27));
-    ctx_wr(slot, 1, (uint32)(dev->port + 1) << 16);
-    ctx_wr(slot, 2, 0);
-    ctx_wr(slot, 3, 0);
-
-    //endpoint context for the HID interrupt IN endpoint (block = dci + 1)
     uint32 *ep = ctx_block(in_ctx, cs, dci + 1);
 
-    //interval: for HS endpoints bInterval is 2^(n-1) microframes
-    //or FS endpoints bInterval is in ms -> convert to 125µs microframes
+    //interval: for HS/SS/SSP endpoints bInterval is 2^(n-1) microframes;
+    //for FS/LS endpoints bInterval is in ms -> convert to 125us microframes
     uint8 ep_interval;
-    if (dev->speed == USB_SPEED_HS || dev->speed == USB_SPEED_SS) {
+    if (dev->speed == USB_SPEED_HS || dev->speed == USB_SPEED_SS ||
+        dev->speed == USB_SPEED_SSP) {
         ep_interval = (interval > 0) ? (interval - 1) : 0;
     } else {
-        //FS: bInterval in ms -> microframes: ms * 8; interval field = log2(ms * 8)
-        uint8 mf = interval * 8;
+        //FS/LS: bInterval in ms -> microframes: ms * 8; interval field = log2(ms * 8)
+        uint32 mf = (uint32)interval * 8U;
+        if (mf < 8U) mf = 8U;
         ep_interval = 0;
-        while (mf > 1) { mf >>= 1; ep_interval++; }
+        while (mf > 1U) { mf >>= 1; ep_interval++; }
     }
     //clamp HID polling to sane minimums under high input rates:
     //keyboard >= 1ms, mouse >= 2ms
@@ -978,7 +1033,8 @@ static void build_config_hid_ctx(xhci_ctrl_t *c, xhci_device_t *dev,
     }
 
     if (xhci_has_quirk(c, XHCI_QUIRK_LIMIT_ENDPOINT_INTERVAL_7) &&
-        (dev->speed == USB_SPEED_HS || dev->speed == USB_SPEED_SS || dev->speed == USB_SPEED_SSP) &&
+        (dev->speed == USB_SPEED_HS || dev->speed == USB_SPEED_SS ||
+         dev->speed == USB_SPEED_SSP) &&
         ep_interval >= 7) {
         ep_interval = 6;
     }
@@ -994,6 +1050,50 @@ static void build_config_hid_ctx(xhci_ctrl_t *c, xhci_device_t *dev,
     ctx_wr(ep, 3, (uint32)(rp >> 32));
     //DW4: Max ESIT Payload [31:16] | average TRB length [15:0]
     ctx_wr(ep, 4, ((uint32)mps << 16) | mps);
+}
+
+static void write_hid_slot_ctx(xhci_ctrl_t *c, xhci_device_t *dev,
+                               void *in_ctx, uint32 add_ep_mask, uint8 max_dci) {
+    uint8 cs = c->ctx_size;
+    uint32 *icc = ctx_block(in_ctx, cs, 0);
+    ctx_wr(icc, 0, 0);
+    ctx_wr(icc, 1, (1U << 0) | add_ep_mask);
+
+    uint32 *slot = ctx_block(in_ctx, cs, 1);
+    ctx_wr(slot, 0, ((uint32)dev->speed << 20) | ((uint32)max_dci << 27));
+    ctx_wr(slot, 1, (uint32)(dev->port + 1) << 16);
+    ctx_wr(slot, 2, 0);
+    ctx_wr(slot, 3, 0);
+}
+
+//build configure endpoint context for one HID endpoint (used during recovery)
+static void build_config_hid_ctx(xhci_ctrl_t *c, xhci_device_t *dev,
+                                 void *in_ctx, uint8 dci, uint8 hid_proto,
+                                 uint16 mps, uint8 interval) {
+    uint8 max_dci = dci;
+    for (uint8 i = 0; i < dev->hid_ep_count; i++) {
+        if (dev->hid_eps[i].active && dev->hid_eps[i].ep_dci > max_dci) {
+            max_dci = dev->hid_eps[i].ep_dci;
+        }
+    }
+    write_hid_slot_ctx(c, dev, in_ctx, (1U << dci), max_dci);
+    fill_hid_ep_ctx(c, dev, in_ctx, dci, hid_proto, mps, interval);
+}
+
+//build configure endpoint context for all active HID endpoints on a device
+static void build_config_hid_ctxs(xhci_ctrl_t *c, xhci_device_t *dev, void *in_ctx) {
+    uint32 add_mask = 0;
+    uint8  max_dci  = 1;
+
+    for (uint8 i = 0; i < dev->hid_ep_count; i++) {
+        xhci_hid_ep_t *hep = &dev->hid_eps[i];
+        if (!hep->active || hep->ep_dci == 0) continue;
+        add_mask |= (1U << hep->ep_dci);
+        if (hep->ep_dci > max_dci) max_dci = hep->ep_dci;
+        fill_hid_ep_ctx(c, dev, in_ctx, hep->ep_dci, hep->proto,
+                        hep->ep_mps, hep->interval);
+    }
+    write_hid_slot_ctx(c, dev, in_ctx, add_mask, max_dci);
 }
 
 //event ring processing (called from IRQ handler and polling loops)
@@ -1020,11 +1120,15 @@ static void xhci_drain_events(xhci_ctrl_t *c) {
 
         switch (type) {
         case TRB_TYPE_CMD_COMPLETE: {
-            c->cmd_cc   = cc;
-            //enable Slot returns the new slot ID in bits [31:24] of control
-            if (cc == TRB_CC_SUCCESS)
-                c->cmd_slot = slot;
-            c->cmd_done = 1;
+            if (c->last_cmd_phys == 0 || trb->param == c->last_cmd_phys) {
+                c->cmd_cc = cc;
+                //Enable Slot returns the new slot ID in bits [31:24] of control
+                if (cc == TRB_CC_SUCCESS) {
+                    c->cmd_slot = slot;
+                }
+                __atomic_store_n(&c->cmd_done, 1, __ATOMIC_RELEASE);
+                thread_wake_all(&c->cmd_wq);
+            }
             break;
         }
 
@@ -1038,43 +1142,49 @@ static void xhci_drain_events(xhci_ctrl_t *c) {
                 bool trust_tx_length = xhci_has_quirk(c, XHCI_QUIRK_TRUST_TX_LENGTH);
                 bool spurious_success = xhci_has_quirk(c, XHCI_QUIRK_SPURIOUS_SUCCESS);
 
-                if (cc == TRB_CC_SUCCESS && residual != 0 && trust_tx_length) {
-                    //some controllers report "success" for short transfers;
-                    //normalize that to SHORT_PKT so the caller sees the real state
-                    cc = TRB_CC_SHORT_PKT;
-                } else if (cc == TRB_CC_SUCCESS && residual != 0 && spurious_success) {
-                    //older controllers can signal success while leaving part of
-                    //the transfer uncompleted; make that visible to callers.
+                if (cc == TRB_CC_SUCCESS && residual != 0 &&
+                    (trust_tx_length || spurious_success)) {
                     cc = TRB_CC_SHORT_PKT;
                 }
 
                 if (ep_dci == DCI_EP0) {
                     dev->ctrl_cc       = cc;
                     dev->ctrl_residual = residual;
-                    dev->ctrl_done     = 1;
-                } else if (dev->is_hid && ep_dci == dev->hid_ep_dci) {
-                    if (dev->hid_recovering) break;
-                    //this completion corresponds to the one armed interrupt TRB
-                    dev->hid_intr_queued = false;
-                    if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PKT) {
-                        uint32 actual = dev->hid_ep_mps - residual;
-                        //defer HID processing to outside evt_lock so we
-                        //don't hold it across kmalloc/channel/sched locks
-                        if (c->hid_pending_count < HID_PENDING_MAX) {
-                            hid_pending_t *hp = &c->hid_pending[c->hid_pending_count++];
-                            hp->proto = dev->hid_proto;
-                            hp->slot  = (uint8)slot;
-                            hp->len   = (uint16)(actual > 64 ? 64 : actual);
-                            memcpy(hp->data, dev->hid_buf, hp->len);
+                    __atomic_store_n(&dev->ctrl_done, 1, __ATOMIC_RELEASE);
+                    thread_wake_all(&dev->ctrl_wq);
+                } else if (dev->is_hid) {
+                    for (uint8 idx = 0; idx < dev->hid_ep_count; idx++) {
+                        xhci_hid_ep_t *hep = &dev->hid_eps[idx];
+                        if (!hep->active || hep->ep_dci != ep_dci) continue;
+                        if (hep->recovering) break;
+
+                        //this completion corresponds to the one armed interrupt TRB
+                        hep->intr_queued = false;
+                        if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PKT) {
+                            uint32 xfer_len = hep->ep_mps ? hep->ep_mps : 8U;
+                            if (xfer_len > PAGE_SIZE) xfer_len = PAGE_SIZE;
+                            uint32 actual = (residual <= xfer_len) ? (xfer_len - residual) : 0U;
+                            //defer HID processing outside evt_lock (including len==0 so pipe re-arms)
+                            if (c->hid_pending_count < HID_PENDING_MAX) {
+                                hid_pending_t *hp = &c->hid_pending[c->hid_pending_count++];
+                                hp->slot    = (uint8)slot;
+                                hp->hid_idx = idx;
+                                hp->len     = (uint16)(actual > sizeof(hp->data)
+                                                       ? sizeof(hp->data) : actual);
+                                if (hp->len > 0) {
+                                    memcpy(hp->data, hep->buf, hp->len);
+                                }
+                            }
+                        } else {
+                            static bool hid_cc_reported[256];
+                            if (!hid_cc_reported[cc]) {
+                                hid_cc_reported[cc] = true;
+                                printf("[xhci] HID transfer error cc=%u slot=%u dci=%u\n",
+                                       cc, slot, ep_dci);
+                            }
+                            c->hid_recovery_needed = true;
                         }
-                    } else {
-                        static bool hid_cc_reported[256];
-                        if (!hid_cc_reported[cc]) {
-                            hid_cc_reported[cc] = true;
-                            printf("[xhci] HID transfer error cc=%u slot=%u dci=%u\n",
-                                   cc, slot, ep_dci);
-                        }
-                        c->hid_recovery_needed = true;
+                        break;
                     }
                 }
             }
@@ -1084,23 +1194,22 @@ static void xhci_drain_events(xhci_ctrl_t *c) {
         case TRB_TYPE_HC_EVT:
             if (cc == TRB_CC_EVENT_RING_FULL || cc == TRB_CC_EVENT_LOST) {
                 //defer recovery outside the drain loop
-                //doing command traffic
-                //inside event consumption can recurse badly under pressure
+                //doing command traffic inside event consumption can recurse badly
                 c->hid_recovery_needed = true;
             }
             break;
 
         case TRB_TYPE_PORT_CHANGE: {
-            //port ID is in DW1 bits [31:24] = param bits [63:56]
-            uint8 port1 = (uint8)((trb->param >> 56) & 0xFF);
+            //port ID is in DW0 bits [31:24] = param bits [31:24] (xHCI §6.4.2.3)
+            uint8 port1 = (uint8)((trb->param >> 24) & 0xFF);
             if (port1 >= 1 && port1 <= c->max_ports) {
-                if (!(op_read32(c, XHCI_PORTSC(port1 - 1)) & PORTSC_CCS)) {
+                uint32 portsc = op_read32(c, XHCI_PORTSC(port1 - 1));
+                if (!(portsc & PORTSC_CCS)) {
                     c->disconnect_ports[port1] = true;
                 }
-                //acknowledge by clearing all W1C bits on that port
-                uint32 portsc = op_read32(c, XHCI_PORTSC(port1 - 1));
+                //acknowledge asserted W1C bits without writing PED=1 (RW1CS disables port)
                 op_write32(c, XHCI_PORTSC(port1 - 1),
-                           (portsc & ~PORTSC_W1C_MASK) | PORTSC_W1C_MASK);
+                           xhci_portsc_neutral(portsc) | (portsc & PORTSC_W1C_MASK));
             }
             break;
         }
@@ -1126,47 +1235,107 @@ static void xhci_ack_events(xhci_ctrl_t *c) {
     evt_update_erdp(c);
 }
 
-static void xhci_process_events(xhci_ctrl_t *c) {
-    //drain event ring and re-arm HID endpoints under lock
-    //re-arming (xhci_queue_intr) must happen inside evt_lock so that no
-    //concurrent drain on another CPU can observe hid_intr_queued in a
-    //stale state, which would permanently kill the interrupt pipe on SMP
+static bool xhci_any_hid_active(uint8 target_proto, const xhci_device_t *excluding) {
+    xhci_ctrl_t *ctrls[XHCI_MAX_CTRLS];
+    uint32 count = 0;
+
+    irq_state_t fl = spinlock_irq_acquire(&g_ctrl_lock);
+    count = g_ctrl_count;
+    if (count > XHCI_MAX_CTRLS) count = XHCI_MAX_CTRLS;
+    for (uint32 i = 0; i < count; i++) {
+        ctrls[i] = g_ctrls[i];
+    }
+    spinlock_irq_release(&g_ctrl_lock, fl);
+
+    for (uint32 ci = 0; ci < count; ci++) {
+        xhci_ctrl_t *ctrl = ctrls[ci];
+        if (!ctrl) continue;
+        for (uint32 s = 1; s <= XHCI_MAX_SLOTS; s++) {
+            const xhci_device_t *dev = &ctrl->devices[s];
+            if (dev == excluding || !dev->in_use || dev->disable_in_progress || !dev->is_hid) {
+                continue;
+            }
+            for (uint8 ei = 0; ei < dev->hid_ep_count; ei++) {
+                const xhci_hid_ep_t *hep = &dev->hid_eps[ei];
+                if (!hep->active) continue;
+                if (target_proto == HID_PROTO_KEYBOARD &&
+                    (hep->state.has_kbd || hep->proto == HID_PROTO_KEYBOARD)) {
+                    return true;
+                }
+                if (target_proto == HID_PROTO_MOUSE &&
+                    (hep->state.has_mouse || hep->proto == HID_PROTO_MOUSE)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static uint32 xhci_drain_and_deliver_hid(xhci_ctrl_t *c, bool ack_hw) {
+    hid_pending_t local_pending[HID_PENDING_MAX];
+
     irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
+    if (ack_hw) {
+        //clear interrupt status before draining to avoid races on 0.96 controllers
+        uint32 iman = rt_read32(c, XHCI_RT_IMAN(0));
+        rt_write32(c, XHCI_RT_IMAN(0), iman | IMAN_IP);
+        op_write32(c, XHCI_OP_USBSTS, USBSTS_EINT | USBSTS_PCD | USBSTS_HSE);
+    }
 
-    //clear interrupt status before draining to avoid race conditions on 0.96 ocntrollers
-    uint32 iman = rt_read32(c, XHCI_RT_IMAN(0));
-    rt_write32(c, XHCI_RT_IMAN(0), iman | IMAN_IP);
-    op_write32(c, XHCI_OP_USBSTS, USBSTS_EINT | USBSTS_PCD | USBSTS_HSE);
-
+    uint32 prev_deq = c->evt_deq;
     c->hid_pending_count = 0;
     xhci_drain_events(c);
 
-    //update ERDP and clear EHB after draining
-    evt_update_erdp(c);
-    uint32 n_pending = c->hid_pending_count;
+    if (ack_hw || c->evt_deq != prev_deq) {
+        evt_update_erdp(c);
+    }
 
-    //re-arm HID interrupt endpoints while still holding evt_lock
-    for (uint32 i = 0; i < n_pending; i++) {
-        hid_pending_t *hp = &c->hid_pending[i];
+    uint32 n = c->hid_pending_count;
+    for (uint32 i = 0; i < n; i++) {
+        local_pending[i] = c->hid_pending[i];
+        hid_pending_t *hp = &local_pending[i];
         if (hp->slot >= 1 && hp->slot <= XHCI_MAX_SLOTS) {
             xhci_device_t *dev = &c->devices[hp->slot];
-            if (dev->in_use && dev->is_hid)
-                xhci_queue_intr(c, dev);
+            if (dev->in_use && dev->is_hid) {
+                xhci_queue_intr(c, dev, hp->hid_idx);
+            }
+        }
+    }
+
+    //if burst saturated HID_PENDING_MAX, ensure every active HID pipe stays armed
+    if (n >= HID_PENDING_MAX) {
+        for (uint32 s = 1; s <= XHCI_MAX_SLOTS; s++) {
+            xhci_device_t *dev = &c->devices[s];
+            if (!dev->in_use || !dev->is_hid) continue;
+            for (uint8 ei = 0; ei < dev->hid_ep_count; ei++) {
+                xhci_queue_intr(c, dev, ei);
+            }
         }
     }
     spinlock_irq_release(&c->evt_lock, fl);
 
     xhci_process_disconnects(c);
 
-    //deliver HID reports outside the lock (quite heavy work
-    for (uint32 i = 0; i < n_pending; i++) {
-        hid_pending_t *hp = &c->hid_pending[i];
+    for (uint32 i = 0; i < n; i++) {
+        hid_pending_t *hp = &local_pending[i];
+        if (hp->len == 0) continue;
         if (hp->slot >= 1 && hp->slot <= XHCI_MAX_SLOTS) {
             xhci_device_t *dev = &c->devices[hp->slot];
-            if (dev->in_use && dev->is_hid)
-                hid_report_received(hp->proto, hp->data, hp->len);
+            if (dev->in_use && dev->is_hid && hp->hid_idx < dev->hid_ep_count) {
+                xhci_hid_ep_t *hep = &dev->hid_eps[hp->hid_idx];
+                if (hep->active) {
+                    hid_state_report_received(&hep->state, hp->data, hp->len);
+                }
+            }
         }
     }
+
+    return n;
+}
+
+static void xhci_process_events(xhci_ctrl_t *c) {
+    (void)xhci_drain_and_deliver_hid(c, true);
 }
 
 static void xhci_cleanup_device(xhci_ctrl_t *c, uint8 slot) {
@@ -1174,7 +1343,7 @@ static void xhci_cleanup_device(xhci_ctrl_t *c, uint8 slot) {
 
     xhci_device_t *dev = &c->devices[slot];
 
-    //serialize the cleanup by ensuring only one waiter submits disable slot and frees resources
+    //serialize cleanup so only one caller submits disable slot and frees resources
     irq_state_t fl_evt = spinlock_irq_acquire(&c->evt_lock);
     if (dev->disable_in_progress) {
         spinlock_irq_release(&c->evt_lock, fl_evt);
@@ -1184,23 +1353,28 @@ static void xhci_cleanup_device(xhci_ctrl_t *c, uint8 slot) {
     spinlock_irq_release(&c->evt_lock, fl_evt);
 
     uint8 slot_id = dev->slot_id;
+    bool had_kbd = false;
+    bool had_mouse = false;
+    if (dev->is_hid) {
+        for (uint8 ei = 0; ei < dev->hid_ep_count; ei++) {
+            xhci_hid_ep_t *hep = &dev->hid_eps[ei];
+            if (!hep->active) continue;
+            if (hep->state.has_kbd || hep->proto == HID_PROTO_KEYBOARD) had_kbd = true;
+            if (hep->state.has_mouse || hep->proto == HID_PROTO_MOUSE) had_mouse = true;
+        }
+    }
 
     if (dev->in_use && slot_id == slot) {
         (void)cmd_disable_slot_submit(c, slot_id);
     }
 
-    if (dev->is_hid) {
-        if (dev->hid_proto == USB_HID_PROTO_KEYBOARD) {
-            hid_usb_keyboard_detached();
-        } else if (dev->hid_proto == USB_HID_PROTO_MOUSE) {
-            hid_usb_mouse_detached();
+    for (uint8 ei = 0; ei < XHCI_MAX_HID_EPS; ei++) {
+        if (dev->hid_eps[ei].buf_phys) {
+            pmm_free(dev->hid_eps[ei].buf_phys, 1);
+            dev->hid_eps[ei].buf_phys = NULL;
+            dev->hid_eps[ei].buf = NULL;
         }
-    }
-
-    if (dev->hid_buf_phys) {
-        pmm_free(dev->hid_buf_phys, 1);
-        dev->hid_buf_phys = NULL;
-        dev->hid_buf = NULL;
+        dev->hid_eps[ei].active = false;
     }
 
     for (uint32 i = 0; i < XHCI_MAX_EP; i++) {
@@ -1221,6 +1395,13 @@ static void xhci_cleanup_device(xhci_ctrl_t *c, uint8 slot) {
     }
 
     memset(dev, 0, sizeof(*dev));
+
+    if (had_kbd && !xhci_any_hid_active(HID_PROTO_KEYBOARD, dev)) {
+        hid_usb_keyboard_detached();
+    }
+    if (had_mouse && !xhci_any_hid_active(HID_PROTO_MOUSE, dev)) {
+        hid_usb_mouse_detached();
+    }
 }
 
 static void xhci_process_disconnects(xhci_ctrl_t *c) {
@@ -1231,7 +1412,7 @@ static void xhci_process_disconnects(xhci_ctrl_t *c) {
         for (uint32 slot = 1; slot <= XHCI_MAX_SLOTS; slot++) {
             xhci_device_t *dev = &c->devices[slot];
             if (dev->slot_id == slot && dev->port == (port1 - 1) &&
-                (dev->in_use || dev->out_ctx_phys || dev->hid_buf_phys)) {
+                (dev->in_use || dev->out_ctx_phys || dev->is_hid)) {
                 xhci_cleanup_device(c, (uint8)slot);
                 break;
             }
@@ -1240,30 +1421,7 @@ static void xhci_process_disconnects(xhci_ctrl_t *c) {
 }
 
 static uint32 xhci_poll_pending_hid(xhci_ctrl_t *c) {
-    irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
-    c->hid_pending_count = 0;
-    xhci_drain_events(c);
-    uint32 n = c->hid_pending_count;
-    for (uint32 j = 0; j < n; j++) {
-        hid_pending_t *hp = &c->hid_pending[j];
-        if (hp->slot >= 1 && hp->slot <= XHCI_MAX_SLOTS) {
-            xhci_device_t *dev = &c->devices[hp->slot];
-            if (dev->in_use && dev->is_hid)
-                xhci_queue_intr(c, dev);
-        }
-    }
-    spinlock_irq_release(&c->evt_lock, fl);
-
-    xhci_process_disconnects(c);
-
-    for (uint32 j = 0; j < n; j++)
-        if (c->hid_pending[j].slot >= 1 && c->hid_pending[j].slot <= XHCI_MAX_SLOTS) {
-            xhci_device_t *dev = &c->devices[c->hid_pending[j].slot];
-            if (dev->in_use && dev->is_hid)
-                hid_report_received(c->hid_pending[j].proto, c->hid_pending[j].data, c->hid_pending[j].len);
-        }
-
-    return n;
+    return xhci_drain_and_deliver_hid(c, false);
 }
 
 static void xhci_recover_hid_endpoints(xhci_ctrl_t *c) {
@@ -1271,39 +1429,48 @@ static void xhci_recover_hid_endpoints(xhci_ctrl_t *c) {
         xhci_device_t *dev = &c->devices[s];
         if (!dev->in_use || !dev->is_hid) continue;
 
-        //rebuild endpoint state if transfer events were lost or failed
-        dev->hid_recovering = true;
-        dev->hid_intr_queued = false;
+        for (uint8 idx = 0; idx < dev->hid_ep_count; idx++) {
+            xhci_hid_ep_t *hep = &dev->hid_eps[idx];
+            if (!hep->active || hep->ep_dci == 0) continue;
 
-        (void)cmd_reset_ep(c, dev->slot_id, dev->hid_ep_dci);
-        ring_reinit(&dev->ep_ring[dev->hid_ep_dci - 1]);
+            irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
+            hep->recovering = true;
+            hep->intr_queued = false;
+            spinlock_irq_release(&c->evt_lock, fl);
 
-        if (xhci_has_quirk(c, XHCI_QUIRK_RESET_EP_QUIRK)) {
-            uintptr in_ctx_phys = 0;
-            void *in_ctx = alloc_input_ctx(c, &in_ctx_phys);
-            if (in_ctx) {
-                memset(in_ctx, 0, PAGE_SIZE);
-                build_config_hid_ctx(c, dev, in_ctx, dev->hid_ep_dci,
-                                     dev->hid_proto, dev->hid_ep_mps,
-                                     dev->hid_interval);
+            (void)cmd_reset_ep(c, dev->slot_id, hep->ep_dci);
+            ring_reinit(&dev->ep_ring[hep->ep_dci - 1]);
 
-                int cc = cmd_configure_ep(c, dev->slot_id, in_ctx_phys);
-                if (cc != TRB_CC_SUCCESS) {
-                    printf("[xhci] slot %u: HID reconfigure failed (cc=%d)\n",
-                           dev->slot_id, cc);
+            if (xhci_has_quirk(c, XHCI_QUIRK_RESET_EP_QUIRK)) {
+                uintptr in_ctx_phys = 0;
+                void *in_ctx = alloc_input_ctx(c, &in_ctx_phys);
+                if (in_ctx) {
+                    memset(in_ctx, 0, PAGE_SIZE);
+                    build_config_hid_ctx(c, dev, in_ctx, hep->ep_dci,
+                                         hep->proto, hep->ep_mps,
+                                         hep->interval);
+
+                    int cc = cmd_configure_ep(c, dev->slot_id, in_ctx_phys);
+                    if (cc != TRB_CC_SUCCESS) {
+                        printf("[xhci] slot %u: HID reconfigure failed (cc=%d)\n",
+                               dev->slot_id, cc);
+                    }
+                    pmm_free((void *)in_ctx_phys, 1);
+                } else {
+                    printf("[xhci] slot %u: HID reconfigure context alloc failed\n",
+                           dev->slot_id);
                 }
-                pmm_free((void *)in_ctx_phys, 1);
-            } else {
-                printf("[xhci] slot %u: HID reconfigure context alloc failed\n",
-                       dev->slot_id);
             }
+
+            (void)cmd_set_tr_deq(c, dev->slot_id, hep->ep_dci,
+                                 dev->ep_ring[hep->ep_dci - 1].phys,
+                                 dev->ep_ring[hep->ep_dci - 1].pcs);
+
+            fl = spinlock_irq_acquire(&c->evt_lock);
+            hep->recovering = false;
+            xhci_queue_intr(c, dev, idx);
+            spinlock_irq_release(&c->evt_lock, fl);
         }
-
-        (void)cmd_set_tr_deq(c, dev->slot_id, dev->hid_ep_dci,
-                             dev->ep_ring[dev->hid_ep_dci - 1].phys);
-
-        dev->hid_recovering = false;
-        xhci_queue_intr(c, dev);
     }
 }
 
@@ -1313,14 +1480,14 @@ static int xhci_port_reset(xhci_ctrl_t *c, uint8 port_idx, uint8 speed) {
     bool is_v096 = (c->hci_ver < 0x0100);
 
     if (!(portsc & PORTSC_PP)) {
-        op_write32(c, XHCI_PORTSC(port_idx), (portsc & ~PORTSC_W1C_MASK) | PORTSC_PP);
+        op_write32(c, XHCI_PORTSC(port_idx), xhci_portsc_neutral(portsc) | PORTSC_PP);
         sleep(20);
         portsc = op_read32(c, XHCI_PORTSC(port_idx));
     }
 
     //on some 0.96 controllers setting PR might not clear automatically or
     //might require specific timing
-    op_write32(c, XHCI_PORTSC(port_idx), (portsc & ~PORTSC_W1C_MASK) | PORTSC_PR);
+    op_write32(c, XHCI_PORTSC(port_idx), xhci_portsc_neutral(portsc) | PORTSC_PR);
 
     //wait for reset to complete
     bool success = false;
@@ -1334,7 +1501,10 @@ static int xhci_port_reset(xhci_ctrl_t *c, uint8 port_idx, uint8 speed) {
                 break;
             }
         } else {
-            if (portsc & PORTSC_PRC) {
+            //xhci_irq() may acknowledge PRC upon Port Status Change Event;
+            //PR==0 with PED==1 confirms reset completed cleanly
+            if ((portsc & PORTSC_PRC) ||
+                (!(portsc & PORTSC_PR) && (portsc & PORTSC_PED))) {
                 success = true;
                 break;
             }
@@ -1346,9 +1516,10 @@ static int xhci_port_reset(xhci_ctrl_t *c, uint8 port_idx, uint8 speed) {
         printf("[xhci] port %u reset timeout (portsc=0x%08X)\n", port_idx, portsc);
     }
 
-    //clear change bits
+    //clear change bits without writing PED=1
     portsc = op_read32(c, XHCI_PORTSC(port_idx));
-    op_write32(c, XHCI_PORTSC(port_idx), (portsc & ~PORTSC_W1C_MASK) | (portsc & PORTSC_W1C_MASK));
+    op_write32(c, XHCI_PORTSC(port_idx),
+               xhci_portsc_neutral(portsc) | (portsc & PORTSC_W1C_MASK));
 
     //settle time
     sleep(20);
@@ -1362,17 +1533,20 @@ static int xhci_port_reset(xhci_ctrl_t *c, uint8 port_idx, uint8 speed) {
     //if SS port is stuck in Polling (pls=7), it needs a Warm Reset on Renesas
     if (is_superspeed && pls == PORTSC_PLS_POLLING) {
         printf("[xhci] port %u: SS stuck in Polling, attempting Warm Reset\n", port_idx);
-        op_write32(c, XHCI_PORTSC(port_idx), (portsc & ~PORTSC_W1C_MASK) | PORTSC_WPR);
+        op_write32(c, XHCI_PORTSC(port_idx), xhci_portsc_neutral(portsc) | PORTSC_WPR);
 
         for (uint32 elapsed = 0; elapsed < 500; elapsed++) {
             portsc = op_read32(c, XHCI_PORTSC(port_idx));
-            if (portsc & PORTSC_WRC) break;
+            if ((portsc & PORTSC_WRC) ||
+                (!(portsc & PORTSC_WPR) && (portsc & PORTSC_PED))) {
+                break;
+            }
             sleep(1);
         }
 
-        //clear WRC
+        //clear WRC without clearing PED
         portsc = op_read32(c, XHCI_PORTSC(port_idx));
-        op_write32(c, XHCI_PORTSC(port_idx), (portsc & ~PORTSC_W1C_MASK) | PORTSC_WRC);
+        op_write32(c, XHCI_PORTSC(port_idx), xhci_portsc_neutral(portsc) | PORTSC_WRC);
 
         portsc = op_read32(c, XHCI_PORTSC(port_idx));
         if (portsc & PORTSC_PED) return 0;
@@ -1410,7 +1584,7 @@ static bool xhci_port_polling_recovery(xhci_ctrl_t *c, uint8 port_idx) {
     printf("[xhci] port %u: polling recovery warm reset\n", port_idx);
     portsc = op_read32(c, XHCI_PORTSC(port_idx));
     op_write32(c, XHCI_PORTSC(port_idx),
-               (portsc & ~PORTSC_W1C_MASK) | PORTSC_WPR);
+               xhci_portsc_neutral(portsc) | PORTSC_WPR);
 
     for (uint32 elapsed = 0; elapsed < 100; elapsed++) {
         portsc = op_read32(c, XHCI_PORTSC(port_idx));
@@ -1547,54 +1721,93 @@ static void xhci_enumerate_device(xhci_ctrl_t *c, uint8 port_idx) {
         goto fail_ep0;
     }
 
-    //walk descriptors looking for HID interface + interrupt endpoint
-    bool       found_hid  = false;
-    uint8      hid_proto  = 0;
-    uint8      hid_iface  = 0;
-    uint8      hid_iface_sub = 0;
-    uint8      hid_iface_proto = 0;
-    uint8      hid_ep_addr = 0;
-    uint16     hid_ep_mps = 0;
-    uint8      hid_ep_ivl = 10;
-    uint16     hid_report_desc_len = 0;
-    usb_hid_desc_t *hid_desc = NULL;
+    //walk descriptors collecting all HID interfaces and their interrupt IN endpoints
+    typedef struct {
+        uint8  iface;
+        uint8  iface_sub;
+        uint8  iface_proto;
+        uint8  ep_addr;
+        uint8  ep_dci;
+        uint16 ep_mps;
+        uint8  ep_ivl;
+        uint16 report_desc_len;
+    } xhci_hid_cand_t;
+
+    xhci_hid_cand_t hid_cands[XHCI_MAX_HID_EPS];
+    memset(hid_cands, 0, sizeof(hid_cands));
+    uint8 hid_cand_count = 0;
 
     uint8 *p   = (uint8 *)desc_virt;
     uint8 *end = p + total_len;
+    bool   cur_alt_zero = true;
     uint8  cur_iface = 0xFF;
     uint8  cur_iface_class = 0;
     uint8  cur_iface_sub   = 0;
     uint8  cur_iface_proto = 0;
+    uint16 cur_report_desc_len = 0;
+    bool   cur_iface_claimed = false;
 
     while (p < end && p[0] >= 2) {
         uint8 dlen  = p[0];
         uint8 dtype = p[1];
+        if (p + dlen > end) break;
 
-        if (dtype == USB_DESC_INTERFACE) {
+        if (dtype == USB_DESC_INTERFACE && dlen >= sizeof(usb_iface_desc_t)) {
             usb_iface_desc_t *id = (usb_iface_desc_t *)p;
-            cur_iface       = id->bInterfaceNumber;
-            cur_iface_class = id->bInterfaceClass;
-            cur_iface_sub   = id->bInterfaceSubClass;
-            cur_iface_proto = id->bInterfaceProtocol;
-        } else if (dtype == USB_DESC_HID) {
-            hid_desc = (usb_hid_desc_t *)p;
-            hid_report_desc_len = hid_desc->wDescriptorLength;
-        } else if (dtype == USB_DESC_ENDPOINT && !found_hid) {
+            cur_alt_zero        = (id->bAlternateSetting == 0);
+            cur_iface           = id->bInterfaceNumber;
+            cur_iface_class     = id->bInterfaceClass;
+            cur_iface_sub       = id->bInterfaceSubClass;
+            cur_iface_proto     = id->bInterfaceProtocol;
+            cur_report_desc_len = 0;
+            cur_iface_claimed   = false;
+        } else if (dtype == USB_DESC_HID && cur_alt_zero &&
+                   cur_iface_class == USB_CLASS_HID &&
+                   dlen >= sizeof(usb_hid_desc_t)) {
+            usb_hid_desc_t *hd = (usb_hid_desc_t *)p;
+            uint16 rdesc_len = 0;
+            const uint8 *opt = p + 6;
+            for (uint8 i = 0; i < hd->bNumDescriptors; i++) {
+                if ((opt + (uint32)i * 3U + 3U) > p + dlen) break;
+                uint8  dt = opt[i * 3U];
+                uint16 dl = (uint16)opt[i * 3U + 1U] | ((uint16)opt[i * 3U + 2U] << 8);
+                if (dt == USB_DESC_HID_REPORT) {
+                    rdesc_len = dl;
+                    break;
+                }
+            }
+            if (rdesc_len == 0 && hd->bDescriptorType2 == USB_DESC_HID_REPORT) {
+                rdesc_len = hd->wDescriptorLength;
+            }
+            cur_report_desc_len = rdesc_len;
+        } else if (dtype == USB_DESC_ENDPOINT && cur_alt_zero &&
+                   cur_iface_class == USB_CLASS_HID && !cur_iface_claimed &&
+                   dlen >= sizeof(usb_ep_desc_t)) {
             usb_ep_desc_t *ed = (usb_ep_desc_t *)p;
-            bool is_in   = USB_EP_IS_IN(ed->bEndpointAddress);
-            uint8 xtype  = ed->bmAttributes & 0x03;
+            bool  is_in = USB_EP_IS_IN(ed->bEndpointAddress);
+            uint8 xtype = ed->bmAttributes & 0x03;
 
-            if (cur_iface_class == USB_CLASS_HID &&
-                is_in && xtype == USB_EP_XFER_INTR) {
-
-                found_hid    = true;
-                hid_proto    = cur_iface_proto; //1=kbd 2=mouse
-                hid_iface    = cur_iface;
-                hid_iface_sub = cur_iface_sub;
-                hid_iface_proto = cur_iface_proto;
-                hid_ep_addr  = ed->bEndpointAddress;
-                hid_ep_mps   = ed->wMaxPacketSize;
-                hid_ep_ivl   = ed->bInterval;
+            if (is_in && xtype == USB_EP_XFER_INTR) {
+                uint8 dci = EP_ADDR_TO_DCI(ed->bEndpointAddress);
+                if (dci >= 2 && dci <= XHCI_MAX_EP) {
+                    if (hid_cand_count < XHCI_MAX_HID_EPS) {
+                        uint16 mps = ed->wMaxPacketSize & 0x7FFU;
+                        if (mps == 0) mps = 8U;
+                        xhci_hid_cand_t *hc = &hid_cands[hid_cand_count++];
+                        hc->iface           = cur_iface;
+                        hc->iface_sub       = cur_iface_sub;
+                        hc->iface_proto     = cur_iface_proto;
+                        hc->ep_addr         = ed->bEndpointAddress;
+                        hc->ep_dci          = dci;
+                        hc->ep_mps          = mps;
+                        hc->ep_ivl          = ed->bInterval;
+                        hc->report_desc_len = cur_report_desc_len;
+                    }
+                    cur_iface_claimed = true;
+                } else {
+                    printf("[xhci] slot %u: ignoring HID EP 0x%02X with out-of-range DCI %u\n",
+                           slot, ed->bEndpointAddress, dci);
+                }
             }
         }
 
@@ -1610,94 +1823,126 @@ static void xhci_enumerate_device(xhci_ctrl_t *c, uint8 port_idx) {
         goto fail_ep0;
     }
 
-    //if this is a HID interface, try to parse the report descriptor so we
-    //can accept report-protocol devices instead of boot-only ones
-    if (found_hid && hid_desc && hid_report_desc_len > 0) {
-        void *report_phys = xhci_dma_alloc(c, 1);
-        if (report_phys) {
+    //fetch and parse HID report descriptors for each candidate HID endpoint
+    void *report_phys = NULL;
+    if (hid_cand_count > 0) {
+        report_phys = xhci_dma_alloc(c, 1);
+    }
+
+    uint8 hid_cand_ep_addrs[XHCI_MAX_HID_EPS] = {0};
+
+    for (uint8 ci = 0; ci < hid_cand_count; ci++) {
+        xhci_hid_cand_t *hc = &hid_cands[ci];
+        uint8 boot_hint = 0;
+        if (hc->iface_sub == USB_HID_SUBCLASS_BOOT &&
+            (hc->iface_proto == USB_HID_PROTO_KEYBOARD ||
+             hc->iface_proto == USB_HID_PROTO_MOUSE)) {
+            boot_hint = hc->iface_proto;
+        }
+
+        hid_device_state_t parsed_state;
+        hid_state_init(&parsed_state, boot_hint);
+
+        bool parsed = false;
+        if (report_phys && hc->report_desc_len > 0) {
             void *report_virt = P2V(report_phys);
-            uint16 fetch_len = hid_report_desc_len;
+            uint16 fetch_len = hc->report_desc_len;
             if (fetch_len > PAGE_SIZE) fetch_len = PAGE_SIZE;
             memset(report_virt, 0, PAGE_SIZE);
 
-            cc = xhci_get_hid_report_descriptor(c, dev, hid_iface, report_virt, (uintptr)report_phys, fetch_len);
+            cc = xhci_get_hid_report_descriptor(c, dev, hc->iface, report_virt,
+                                                 (uintptr)report_phys, fetch_len);
             if (cc == TRB_CC_SUCCESS || cc == TRB_CC_SHORT_PKT) {
-                uint8 parsed_proto = 0;
-                uint8 report_id = 0;
-                uint16 report_len = 0;
-                if (hid_parse_report_descriptor(report_virt, fetch_len, &parsed_proto, &report_id, &report_len)) {
-                    hid_proto = parsed_proto;
-                }
+                parsed = hid_state_parse_descriptor(&parsed_state, report_virt, fetch_len);
             }
-
-            pmm_free(report_phys, 1);
         }
+
+        if (!parsed && boot_hint == 0) {
+            continue;
+        }
+
+        uint8 primary_proto = parsed
+            ? (parsed_state.has_mouse ? HID_PROTO_MOUSE : HID_PROTO_KEYBOARD)
+            : boot_hint;
+
+        if (ring_alloc(c, &dev->ep_ring[hc->ep_dci - 1], XHCI_TR_RING_SIZE,
+                       xhci_has_quirk(c, XHCI_QUIRK_LINK_TRB_CHAIN)) < 0) {
+            continue;
+        }
+        dev->ep_ring_ok[hc->ep_dci - 1] = true;
+
+        void *hid_phys = xhci_dma_alloc(c, 1);
+        if (!hid_phys) {
+            ring_free(&dev->ep_ring[hc->ep_dci - 1]);
+            dev->ep_ring_ok[hc->ep_dci - 1] = false;
+            continue;
+        }
+
+        uint8 hidx = dev->hid_ep_count++;
+        xhci_hid_ep_t *hep = &dev->hid_eps[hidx];
+        hep->active          = true;
+        hep->proto           = primary_proto;
+        hep->iface           = hc->iface;
+        hep->iface_sub       = hc->iface_sub;
+        hep->ep_dci          = hc->ep_dci;
+        hep->ep_mps          = hc->ep_mps;
+        hep->interval        = hc->ep_ivl;
+        hep->report_desc_len = hc->report_desc_len;
+        hep->intr_queued     = false;
+        hep->recovering      = false;
+        hep->buf_phys        = hid_phys;
+        hep->buf             = P2V(hid_phys);
+        memset(hep->buf, 0, PAGE_SIZE);
+        hep->state           = parsed_state;
+        hid_cand_ep_addrs[hidx] = hc->ep_addr;
     }
 
-    if (hid_proto != HID_PROTO_KEYBOARD && hid_proto != HID_PROTO_MOUSE) {
-        if (found_hid && hid_iface_sub == USB_HID_SUBCLASS_BOOT &&
-            (hid_iface_proto == USB_HID_PROTO_KEYBOARD || hid_iface_proto == USB_HID_PROTO_MOUSE)) {
-            hid_proto = hid_iface_proto;
-        } else {
-            found_hid = false;
-        }
+    if (report_phys) {
+        pmm_free(report_phys, 1);
     }
 
-    //if HID configure endpoint and start polling
-    if (found_hid &&
-        (hid_proto == USB_HID_PROTO_KEYBOARD || hid_proto == USB_HID_PROTO_MOUSE)) {
-
-        uint8 dci = EP_ADDR_TO_DCI(hid_ep_addr);
-        if (dci < 1 || dci >= XHCI_MAX_EP + 1) {
-            printf("[xhci] slot %u: bad HID EP DCI %u\n", slot, dci);
-            goto skip_hid;
-        }
-
-        //allocate transfer ring for the HID interrupt endpoint
-        if (ring_alloc(c, &dev->ep_ring[dci - 1], XHCI_TR_RING_SIZE,
-                       xhci_has_quirk(c, XHCI_QUIRK_LINK_TRB_CHAIN)) < 0)
-            goto skip_hid;
-        dev->ep_ring_ok[dci - 1] = true;
-
-        //configure endpoint command
+    if (dev->hid_ep_count > 0) {
         memset(in_ctx, 0, PAGE_SIZE);
-        build_config_hid_ctx(c, dev, in_ctx, dci, hid_proto, hid_ep_mps, hid_ep_ivl);
+        build_config_hid_ctxs(c, dev, in_ctx);
 
         cc = cmd_configure_ep(c, (uint8)slot, in_ctx_phys);
         if (cc != TRB_CC_SUCCESS) {
             printf("[xhci] slot %u: Configure Endpoint failed (cc=%d)\n", slot, cc);
+            for (uint8 i = 0; i < dev->hid_ep_count; i++) {
+                if (dev->hid_eps[i].buf_phys) {
+                    pmm_free(dev->hid_eps[i].buf_phys, 1);
+                    dev->hid_eps[i].buf_phys = NULL;
+                    dev->hid_eps[i].buf = NULL;
+                }
+                dev->hid_eps[i].active = false;
+            }
+            dev->hid_ep_count = 0;
             goto skip_hid;
         }
 
-        //boot-only interfaces can be told to use boot protocol, report-only
-        //interfaces may stall those requests so only issue them when legal
-        if (hid_iface_sub == USB_HID_SUBCLASS_BOOT) {
-            xhci_hid_set_protocol(c, dev, hid_iface, 0);
-            xhci_hid_set_idle(c, dev, hid_iface, 0);
+        dev->is_hid = true;
+
+        //select exact HID protocol BEFORE queueing interrupt IN transfers so device
+        //reports always match the active parser mode (Report vs Boot)
+        for (uint8 i = 0; i < dev->hid_ep_count; i++) {
+            xhci_hid_ep_t *hep = &dev->hid_eps[i];
+            if (hep->iface_sub == USB_HID_SUBCLASS_BOOT) {
+                uint8 proto_mode = hep->state.use_boot_protocol ? 0 : 1;
+                (void)xhci_hid_set_protocol(c, dev, hep->iface, proto_mode);
+                (void)xhci_hid_set_idle(c, dev, hep->iface, 0);
+            }
+
+            const char *kind = (hep->state.has_kbd && hep->state.has_mouse) ? "combo kbd+mouse"
+                : (hep->proto == HID_PROTO_KEYBOARD ? "keyboard" : "mouse");
+            printf("[xhci] slot %u: HID %s (iface %u EP 0x%02X DCI %u mps %u ivl %u, %s)\n",
+                   slot, kind, hep->iface, hid_cand_ep_addrs[i],
+                   hep->ep_dci, hep->ep_mps, hep->interval,
+                   hep->state.use_boot_protocol ? "boot" : "report");
+
+            irq_state_t fl = spinlock_irq_acquire(&c->evt_lock);
+            xhci_queue_intr(c, dev, i);
+            spinlock_irq_release(&c->evt_lock, fl);
         }
-
-        //allocate DMA buffer for HID reports (one page)
-        void *hid_phys = xhci_dma_alloc(c, 1);
-        if (!hid_phys) goto skip_hid;
-        dev->hid_buf_phys = hid_phys;
-        dev->hid_buf      = P2V(hid_phys);
-        memset(dev->hid_buf, 0, PAGE_SIZE);
-
-        dev->is_hid      = true;
-        dev->hid_proto   = hid_proto;
-        dev->hid_ep_dci  = dci;
-        dev->hid_ep_mps  = hid_ep_mps;
-        dev->hid_interval = hid_ep_ivl;
-        dev->hid_iface   = hid_iface;
-        dev->hid_intr_queued = false;
-        dev->hid_recovering = false;
-
-        const char *proto_name = (hid_proto == USB_HID_PROTO_KEYBOARD) ? "keyboard" : "mouse";
-        printf("[xhci] slot %u: HID %s (EP 0x%02X DCI %u mps %u ivl %u)\n",
-               slot, proto_name, hid_ep_addr, dci, hid_ep_mps, hid_ep_ivl);
-
-        //prime the interrupt pipe - queue the first transfer
-        xhci_queue_intr(c, dev);
     }
 
 skip_hid:
@@ -1772,6 +2017,7 @@ void xhci_irq(void) {
         xhci_ctrl_t *c = ctrls[i];
         if (!c) continue;
 
+        __atomic_add_fetch(&c->irq_count, 1, __ATOMIC_RELAXED);
         uint32 sts = op_read32(c, XHCI_OP_USBSTS);
 
         if ((sts & USBSTS_HSE) && !hse_reported) {
@@ -2044,6 +2290,51 @@ static void xhci_init_ctrl(pci_device_t *pci) {
         kfree(c); return;
     }
 
+    //register controller before testing IRQ delivery so xhci_irq() can see it
+    irq_state_t ctrl_flags = spinlock_irq_acquire(&g_ctrl_lock);
+    uint32 ctrl_slot = g_ctrl_count;
+    if (g_ctrl_count < XHCI_MAX_CTRLS) {
+        g_ctrl_bar[g_ctrl_count] = bar_phys;
+        g_ctrls[g_ctrl_count++]  = c;
+    }
+    spinlock_irq_release(&g_ctrl_lock, ctrl_flags);
+
+    //verify that MSI/MSI-X interrupts actually invoke xhci_irq() instead of
+    //letting boot-time command polling mask broken IRQ routing until after init
+    if (!c->event_polling) {
+        uint64 irq_before = __atomic_load_n(&c->irq_count, __ATOMIC_ACQUIRE);
+
+        irq_state_t fl = spinlock_irq_acquire(&c->cmd_lock);
+        c->cmd_done = 0;
+        c->cmd_slot = 0;
+        c->last_cmd_phys = ring_enqueue(&c->cmd_ring, 0, 0,
+                                        (TRB_TYPE_NOOP_CMD << TRB_TYPE_SHIFT));
+        db_ring(c, 0, 0);
+        spinlock_irq_release(&c->cmd_lock, fl);
+
+        for (uint32 elapsed = 0; elapsed < 50; elapsed++) {
+            if (c->cmd_done &&
+                __atomic_load_n(&c->irq_count, __ATOMIC_ACQUIRE) > irq_before) {
+                break;
+            }
+            sleep(1);
+        }
+
+        if (!c->cmd_done ||
+            __atomic_load_n(&c->irq_count, __ATOMIC_ACQUIRE) == irq_before) {
+            for (uint32 elapsed = 0; elapsed < 50 && !c->cmd_done; elapsed++) {
+                xhci_poll_pending_hid(c);
+                sleep(1);
+            }
+            c->event_polling = true;
+            printf("[xhci] IRQ delivery unverified (irq_count=%llu cmd_done=%d) - using event polling fallback\n",
+                   (unsigned long long)c->irq_count, c->cmd_done);
+        } else {
+            printf("[xhci] IRQ delivery verified (irq_count=%llu)\n",
+                   (unsigned long long)c->irq_count);
+        }
+    }
+
     if (c->event_polling) {
         process_t *kernel = process_get_kernel();
         thread_t *poll_thread = kernel ? thread_create(kernel, xhci_event_poll_worker, c) : NULL;
@@ -2052,6 +2343,15 @@ static void xhci_init_ctrl(pci_device_t *pci) {
             printf("[xhci] event polling fallback enabled\n");
         } else {
             printf("[xhci] ERR: event polling fallback unavailable\n");
+            ctrl_flags = spinlock_irq_acquire(&g_ctrl_lock);
+            if (ctrl_slot < g_ctrl_count && g_ctrls[ctrl_slot] == c) {
+                for (uint32 j = ctrl_slot; j + 1 < g_ctrl_count; j++) {
+                    g_ctrls[j] = g_ctrls[j + 1];
+                    g_ctrl_bar[j] = g_ctrl_bar[j + 1];
+                }
+                g_ctrl_count--;
+            }
+            spinlock_irq_release(&g_ctrl_lock, ctrl_flags);
             if (!xhci_stop_controller(c)) {
                 printf("[xhci] ERR: controller failed to halt; leaving DMA rings allocated\n");
                 return;
@@ -2064,12 +2364,6 @@ static void xhci_init_ctrl(pci_device_t *pci) {
 
     printf("[xhci] controller running\n");
     printf("[xhci] stage 17: controller running\n");
-    irq_state_t ctrl_flags = spinlock_irq_acquire(&g_ctrl_lock);
-    if (g_ctrl_count < XHCI_MAX_CTRLS) {
-        g_ctrl_bar[g_ctrl_count] = bar_phys;   //record BAR0 for dedup check
-        g_ctrls[g_ctrl_count++]  = c;
-    }
-    spinlock_irq_release(&g_ctrl_lock, ctrl_flags);
 
     if (!xhci_has_quirk(c, XHCI_QUIRK_RENESAS_FW_LOAD)) {
         xhci_nec_get_fw(c);
@@ -2134,7 +2428,12 @@ static void xhci_event_poll_worker(void *arg) {
     //keep the same event/recovery path as xhci_irq so polling and MSI behavior
     //stay identical apart from how the drain is triggered
     while (c && c->event_polling) {
-        xhci_process_events(c);
+        //skip uncached IMAN/USBSTS/ERDP MMIO traffic unless an event TRB is actually ready
+        xhci_trb_t *trb = &c->evt_ring[c->evt_deq];
+        uint32 expected_c = c->evt_ccs ? TRB_C : 0U;
+        if ((__atomic_load_n(&trb->control, __ATOMIC_ACQUIRE) & TRB_C) == expected_c) {
+            xhci_process_events(c);
+        }
         if (__atomic_exchange_n(&c->hid_recovery_needed, false, __ATOMIC_ACQ_REL)) {
             hid_recovery_count++;
             if (hid_recovery_count <= 16) {

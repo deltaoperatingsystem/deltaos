@@ -4,7 +4,7 @@
 typedef uint64 u64_ua __attribute__((aligned(1), may_alias));
 typedef uint32 u32_ua __attribute__((aligned(1), may_alias));
 
-static int has_erms = 0;
+int arch_has_erms = 0;
 static int has_fsrm = 0;
 
 void arch_string_init(void) {
@@ -12,7 +12,7 @@ void arch_string_init(void) {
     arch_cpuid(0, 0, &eax, &ebx, &ecx, &edx);
     if (eax >= 7) {
         arch_cpuid(7, 0, &eax, &ebx, &ecx, &edx);
-        has_erms = (ebx & (1u << 9)) != 0;
+        arch_has_erms = (ebx & (1u << 9)) != 0;
         has_fsrm = (edx & (1u << 4)) != 0;
     }
 }
@@ -85,7 +85,7 @@ void *memcpy(void *dest, const void *src, size n) {
     }
 
     //medium copies (65..255 bytes): unrolled 32-byte GPR loop + overlapping 32-byte tail
-    if (n < 256) {
+    if (n < 256 && (!has_fsrm || n < 64)) {
         const uint8 *s_tail = s + n - 32;
         uint8 *d_tail = d + n - 32;
         do {
@@ -111,12 +111,51 @@ void *memcpy(void *dest, const void *src, size n) {
         return dest;
     }
 
-    //large copies (n >= 256): always use rep movsq + single overlapping qword tail
-    //do not use rep movsb (ERMS/FSRM) in the kernel because memcpy is used on
-    //WC and UC MMIO/VRAM mappings where hardware
-    //disables fast-string microcode and degrades rep movsb to 1-byte bus transfers please
-    void *di = dest;
-    const void *si = src;
+    //large copies on WB RAM: align dest to 16B, then ERMS/FSRM rep movsb or aligned rep movsq + tail
+    size head = (16u - ((uintptr)d & 15u)) & 15u;
+    if (head) {
+        *(u64_ua *)(d)     = *(const u64_ua *)(s);
+        *(u64_ua *)(d + 8) = *(const u64_ua *)(s + 8);
+        d += head;
+        s += head;
+        n -= head;
+    }
+    void *di = d;
+    const void *si = s;
+    if (arch_has_erms || has_fsrm) {
+        size bytes = n;
+        __asm__ volatile (
+            "rep movsb"
+            : "+D"(di), "+S"(si), "+c"(bytes)
+            :
+            : "memory"
+        );
+    } else {
+        size qwords = n >> 3;
+        __asm__ volatile (
+            "rep movsq"
+            : "+D"(di), "+S"(si), "+c"(qwords)
+            :
+            : "memory"
+        );
+        if (n & 7) {
+            *(u64_ua *)(d + n - 8) = *(const u64_ua *)(s + n - 8);
+        }
+    }
+
+    return dest;
+}
+
+//WC/UC MMIO/VRAM copy: always emit 64-bit stores so hardware does not degrade to 1-byte transfers
+void *memcpy_mmio(void *dest, const void *src, size n) {
+    uint8 *d = (uint8 *)dest;
+    const uint8 *s = (const uint8 *)src;
+    if (n <= 32) {
+        copy_small_32(d, s, n);
+        return dest;
+    }
+    void *di = d;
+    const void *si = s;
     size qwords = n >> 3;
     __asm__ volatile (
         "rep movsq"
@@ -127,7 +166,6 @@ void *memcpy(void *dest, const void *src, size n) {
     if (n & 7) {
         *(u64_ua *)(d + n - 8) = *(const u64_ua *)(s + n - 8);
     }
-
     return dest;
 }
 
@@ -175,8 +213,41 @@ void *memset(void *s, int c, size n) {
         return s;
     }
 
-    //medium fills (65..255 bytes): unrolled 32-byte GPR loop + overlapping tail
-    if (n < 256) {
+    //large fills: align dest to 16B, then ERMS rep stosb or aligned rep stosq + tail
+    if (n >= 256 || (has_fsrm && n >= 64)) {
+        size head = (16u - ((uintptr)d & 15u)) & 15u;
+        if (head) {
+            *(u64_ua *)(d)     = pat;
+            *(u64_ua *)(d + 8) = pat;
+            d += head;
+            n -= head;
+        }
+        void *di = d;
+        if (arch_has_erms || has_fsrm) {
+            size bytes = n;
+            __asm__ volatile (
+                "rep stosb"
+                : "+D"(di), "+c"(bytes)
+                : "a"(val)
+                : "memory"
+            );
+        } else {
+            size qwords = n >> 3;
+            __asm__ volatile (
+                "rep stosq"
+                : "+D"(di), "+c"(qwords)
+                : "a"(pat)
+                : "memory"
+            );
+            if (n & 7) {
+                *(u64_ua *)(d + n - 8) = pat;
+            }
+        }
+        return s;
+    }
+
+    //medium fills (65..255 bytes when not taken by FSRM): unrolled 32-byte GPR loop + overlapping tail
+    {
         uint8 *end = d + n - 32;
         do {
             *(u64_ua *)(d)      = pat;
@@ -191,22 +262,6 @@ void *memset(void *s, int c, size n) {
         *(u64_ua *)(end + 24) = pat;
         return s;
     }
-
-    // on l arge fills (n >= 256) always use rep stosq + single overlapping 8-byte tail store
-    //so WC/UC MMIO regions (like VRAM) get 64-bit stores instead of 1-byte ERMS fallback
-    void *di = s;
-    size qwords = n >> 3;
-    __asm__ volatile (
-        "rep stosq"
-        : "+D"(di), "+c"(qwords)
-        : "a"(pat)
-        : "memory"
-    );
-    if (n & 7) {
-        *(u64_ua *)(d + n - 8) = pat;
-    }
-
-    return s;
 }
 
 void *memmove(void *dest, const void *src, size n) {

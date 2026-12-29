@@ -80,6 +80,7 @@ WEAK void keyboard_irq(void) {}
 WEAK bool get_key(char *c) { (void)c; return false; }
 WEAK bool get_keystate(char c) { (void)c; return false; }
 WEAK void keyboard_wait(void) {}
+WEAK void keyboard_push_event(uint8 keycode, uint8 mods, uint8 pressed, uint32 codepoint) { (void)keycode; (void)mods; (void)pressed; (void)codepoint; }
 
 //mouse stubs
 WEAK void mouse_init(void) {}
@@ -118,6 +119,9 @@ WEAK void xhci_start(void) {}
 WEAK void xhci_irq(void) {}
 
 //HID stubs
+WEAK void hid_state_init(hid_device_state_t *state, uint8 boot_proto) { (void)state; (void)boot_proto; }
+WEAK bool hid_state_parse_descriptor(hid_device_state_t *state, const void *desc, uint32 len) { (void)state; (void)desc; (void)len; return false; }
+WEAK void hid_state_report_received(hid_device_state_t *state, const void *report, uint32 len) { (void)state; (void)report; (void)len; }
 WEAK void hid_report_received(uint8 proto, const void *report, uint32 len) { (void)proto; (void)report; (void)len; }
 WEAK bool hid_parse_report_descriptor(const void *desc, uint32 len, uint8 *proto_out, uint8 *report_id_out, uint16 *report_len_out) { (void)desc; (void)len; (void)proto_out; (void)report_id_out; (void)report_len_out; return false; }
 WEAK bool hid_usb_keyboard_active(void) { return false; }
@@ -129,3 +133,6 @@ WEAK void hid_usb_mouse_detached(void) {}
 WEAK void sb16_init(void) {}
 WEAK void sb16_start(void) {}
 WEAK void sb16_tick(void) {}
+
+//Virtio-PCI stubs
+WEAK bool virtio_pci_isr(uint8 vector) { (void)vector; return false; }

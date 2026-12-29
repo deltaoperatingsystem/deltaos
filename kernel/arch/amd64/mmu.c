@@ -1,6 +1,7 @@
 #include <arch/amd64/mmu.h>
 #include <mm/pmm.h>
 #include <mm/mm.h>
+#include <mm/kheap.h>
 #include <lib/string.h>
 #include <lib/io.h>
 #include <arch/amd64/percpu.h>
@@ -24,6 +25,27 @@ static bool mmu_is_current_pagemap(pagemap_t *map) {
 static void mmu_flush_current_tlb(void) {
     uintptr cr3 = mmu_read_cr3();
     __asm__ volatile ("mov %0, %%cr3" :: "r"(cr3) : "memory");
+}
+
+static void mmu_flush_all_tlb(void) {
+    uint64 cr4;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    if (cr4 & (1ULL << 7)) {
+        //toggling CR4.PGE flushes both global and non-global TLB entries
+        __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4 & ~(1ULL << 7)) : "memory");
+        __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4) : "memory");
+    } else {
+        mmu_flush_current_tlb();
+    }
+}
+
+static void mmu_enable_pge(void) {
+    uint64 cr4;
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    if (!(cr4 & (1ULL << 7))) {
+        cr4 |= (1ULL << 7); //CR4.PGE
+        __asm__ volatile ("mov %0, %%cr4" :: "r"(cr4) : "memory");
+    }
 }
 
 pagemap_t *mmu_get_kernel_pagemap(void) {
@@ -53,15 +75,27 @@ static uint64 mmu_read_msr(uint32 msr) {
 
 static uint64 *get_next_level(uint64 *current_table, uint32 index, bool allocate, bool user);
 
+#define TLB_INVLPG_THRESHOLD 32
+
 //global TLB shootdown state (one in-flight request at a time)
 static spinlock_irq_t tlb_sd_lock = SPINLOCK_IRQ_INIT;
 static volatile uintptr tlb_shootdown_virt = 0;
 static volatile size tlb_shootdown_pages = 0;
 static volatile uint64 tlb_shootdown_gen = 0;
+static volatile uint64 tlb_shootdown_targets = 0;
 
 static void tlb_flush_range_local(uintptr virt, size pages) {
-    for (size i = 0; i < pages; i++) {
-        __asm__ volatile ("invlpg (%0)" :: "r"(virt + i * PAGE_SIZE) : "memory");
+    if (pages == 0) return;
+    if (pages <= TLB_INVLPG_THRESHOLD) {
+        for (size i = 0; i < pages; i++) {
+            __asm__ volatile ("invlpg (%0)" :: "r"(virt + i * PAGE_SIZE) : "memory");
+        }
+        return;
+    }
+    if (virt >= 0xFFFF800000000000ULL) {
+        mmu_flush_all_tlb();
+    } else {
+        mmu_flush_current_tlb();
     }
 }
 
@@ -78,8 +112,10 @@ static void tlb_ack_gen(uint64 gen) {
 }
 
 static bool tlb_gen_quiescent(uint64 gen) {
+    uint64 targets = __atomic_load_n(&tlb_shootdown_targets, __ATOMIC_ACQUIRE);
     uint32 count = percpu_cpu_count();
     for (uint32 i = 0; i < count; i++) {
+        if (!(targets & (1ULL << i))) continue;
         percpu_t *cpu = percpu_get_by_index(i);
         if (!cpu || !cpu->started) continue;
         if (cpu->tlb_gen < gen) return false;
@@ -131,6 +167,14 @@ void mmu_tlb_shootdown_range(uintptr virt, size pages) {
     if (!apic_is_enabled()) return;
 
     percpu_t *self = percpu_get();
+    bool is_kernel_va = (virt >= 0xFFFF800000000000ULL);
+    if (!is_kernel_va && self && self->active_pagemap) {
+        pagemap_t *cur_map = (pagemap_t *)self->active_pagemap;
+        uint64 active = __atomic_load_n(&cur_map->active_cpus, __ATOMIC_ACQUIRE);
+        if ((active & ~(1ULL << self->cpu_index)) == 0) {
+            return;
+        }
+    }
 
     for (;;) {
         irq_state_t flags = spinlock_irq_acquire(&tlb_sd_lock);
@@ -145,23 +189,34 @@ void mmu_tlb_shootdown_range(uintptr virt, size pages) {
             continue;
         }
 
+        uint64 target_mask = 0;
+        for (uint32 i = 0; i < count && i < MAX_CPUS; i++) {
+            percpu_t *cpu = percpu_get_by_index(i);
+            if (!cpu || cpu == self || !cpu->started) continue;
+            target_mask |= (1ULL << i);
+        }
+        if (!is_kernel_va && self && self->active_pagemap) {
+            pagemap_t *cur_map = (pagemap_t *)self->active_pagemap;
+            target_mask &= __atomic_load_n(&cur_map->active_cpus, __ATOMIC_ACQUIRE);
+        }
+        if (target_mask == 0) {
+            spinlock_irq_release(&tlb_sd_lock, flags);
+            return;
+        }
+
         uint64 gen = cur + 1;
-        //publish virt/pages before gen so receivers see the updated range
+        //publish virt/pages/targets before gen so receivers see the updated range
         tlb_shootdown_virt = virt;
         tlb_shootdown_pages = pages;
+        tlb_shootdown_targets = target_mask;
         __atomic_thread_fence(__ATOMIC_RELEASE);
         tlb_shootdown_gen = gen;
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-        //snapshot online target CPUs and send shootdown IPIs
-        bool targeted[MAX_CPUS];
-        for (uint32 i = 0; i < MAX_CPUS; i++) {
-            targeted[i] = false;
-        }
+        //send shootdown IPIs only to targeted CPUs
         for (uint32 i = 0; i < count && i < MAX_CPUS; i++) {
+            if (!(target_mask & (1ULL << i))) continue;
             percpu_t *cpu = percpu_get_by_index(i);
-            if (!cpu || cpu == self || !cpu->started) continue;
-            targeted[i] = true;
             apic_send_ipi(cpu->apic_id, IPI_TLB_SHOOTDOWN);
         }
 
@@ -170,9 +225,9 @@ void mmu_tlb_shootdown_range(uintptr virt, size pages) {
         //release lock before spinning so other CPUs can wait with IRQs enabled
         spinlock_irq_release(&tlb_sd_lock, flags);
 
-        //wait for all targeted CPUs and any newly started CPUs to ack
+        //wait for all targeted CPUs to ack
         for (uint32 i = 0; i < count && i < MAX_CPUS; i++) {
-            if (!targeted[i]) continue;
+            if (!(target_mask & (1ULL << i))) continue;
             percpu_t *cpu = percpu_get_by_index(i);
             while (__atomic_load_n(&cpu->tlb_gen, __ATOMIC_ACQUIRE) < gen) {
                 arch_pause();
@@ -200,8 +255,14 @@ static void mmu_init_pat(void) {
     mmu_write_msr(MSR_IA32_PAT, pat);
 }
 
+void mmu_init_ap(void) {
+    mmu_init_pat();
+    mmu_enable_pge();
+}
+
 void mmu_init(void) {
     mmu_init_pat();
+    mmu_enable_pge();
     
     pagemap_t *map = mmu_get_kernel_pagemap();
     uint64 *pml4 = (uint64 *)P2V(map->top_level);
@@ -285,110 +346,121 @@ void mmu_debug_walk(pagemap_t *map, uintptr virt, const char *label) {
     printf("[mmu]   mapped to phys=0x%lx\n", pt_entry & AMD64_PTE_ADDR_MASK);
 }
 
-void mmu_map_range(pagemap_t *map, uintptr virt, uintptr phys, size pages, uint64 flags) {
-    uint64 *pml4 = (uint64 *)P2V(map->top_level);
-
+static uint64 mmu_flags_to_pte(uint64 flags, bool *is_wc_out, bool *user_out) {
     uint64 pte_flags = AMD64_PTE_PRESENT;
     if (flags & MMU_FLAG_WRITE) pte_flags |= AMD64_PTE_WRITE;
     if (flags & MMU_FLAG_USER)  pte_flags |= AMD64_PTE_USER;
     if (flags & MMU_FLAG_NOCACHE) pte_flags |= (AMD64_PTE_PCD | AMD64_PTE_PWT);
     if (!(flags & MMU_FLAG_EXEC)) pte_flags |= AMD64_PTE_NX;
 
-    //check for write combining
-    bool is_wc = (flags & MMU_FLAG_WC) != 0;
+    *is_wc_out = (flags & MMU_FLAG_WC) != 0;
+    *user_out = (flags & MMU_FLAG_USER) != 0;
+    return pte_flags;
+}
 
-    bool user = (flags & MMU_FLAG_USER) != 0;
+static bool mmu_map_4k_in_pd(uint64 *pd, uintptr cur_virt, uintptr cur_phys,
+                             uint64 pte_flags, bool is_wc, bool user) {
+    //if the PD entry is already a HUGE page we must split/overwrite it to map a 4KB page
+    if (pd[PD_IDX(cur_virt)] & AMD64_PTE_HUGE) {
+        uint64 old_entry = pd[PD_IDX(cur_virt)];
+        uintptr base_phys = old_entry & AMD64_PTE_ADDR_MASK;
+        uint64 split_flags = old_entry & ~AMD64_PTE_ADDR_MASK & ~AMD64_PTE_HUGE;
+
+        void *pt_phys = pmm_alloc(1);
+        if (!pt_phys) {
+            printf("[mmu] ERR: failed to allocate PT for split\n");
+            return false;
+        }
+        uint64 *pt_virt = (uint64 *)P2V(pt_phys);
+        for (int j = 0; j < 512; j++) {
+            pt_virt[j] = (base_phys + ((uintptr)j * 4096)) | split_flags;
+        }
+        pd[PD_IDX(cur_virt)] = (uintptr)pt_phys | AMD64_PTE_PRESENT | AMD64_PTE_WRITE | (user ? AMD64_PTE_USER : 0);
+    }
+
+    uint64 *pt = get_next_level(pd, PD_IDX(cur_virt), true, user);
+    if (!pt) {
+        printf("[mmu] ERR: failed to allocate PT for virt 0x%lx\n", cur_virt);
+        return false;
+    }
+
+    uint64 leaf_flags = pte_flags;
+    if (is_wc) {
+        leaf_flags |= AMD64_PTE_PAT;
+        leaf_flags &= ~(AMD64_PTE_PCD | AMD64_PTE_PWT);
+    }
+    pt[PT_IDX(cur_virt)] = (cur_phys & AMD64_PTE_ADDR_MASK) | leaf_flags;
+    return true;
+}
+
+void mmu_map_range(pagemap_t *map, uintptr virt, uintptr phys, size pages, uint64 flags) {
+    if (!map || pages == 0) return;
+    uint64 *pml4 = (uint64 *)P2V(map->top_level);
+    bool is_wc = false;
+    bool user = false;
+    uint64 pte_flags = mmu_flags_to_pte(flags, &is_wc, &user);
+    if (!user && virt >= 0xFFFF800000000000ULL) {
+        pte_flags |= AMD64_PTE_GLOBAL;
+    }
     bool flush_tlb = mmu_is_current_pagemap(map) || map == mmu_get_kernel_pagemap();
-    //printf("[mmu] map_range virt=0x%lx phys=0x%lx pages=%zu flags=0x%lx\n", virt, phys, pages, flags);
+
+    uint32 cached_pml4 = ~0U;
+    uint32 cached_pdp_idx = ~0U;
+    uint64 *pdp = NULL;
+    uint64 *pd = NULL;
 
     size i = 0;
     while (i < pages) {
         uintptr cur_virt = virt + (i * PAGE_SIZE);
         uintptr cur_phys = phys + (i * PAGE_SIZE);
+        uint32 pml4_i = PML4_IDX(cur_virt);
+        uint32 pdp_i = PDP_IDX(cur_virt);
 
-        uint64 *pdp = get_next_level(pml4, PML4_IDX(cur_virt), true, user);
-        if (!pdp) {
-            //if get_next_level failed it might be because the entry is a HUGE page
-            //we treat this as a fatal error for now but in kernel space we could overwrite
-            printf("[mmu] ERR: failed to traverse PML4 index %d for 0x%lx\n", PML4_IDX(cur_virt), cur_virt);
-            return;
+        if (pml4_i != cached_pml4) {
+            pdp = get_next_level(pml4, pml4_i, true, user);
+            if (!pdp) {
+                printf("[mmu] ERR: failed to traverse PML4 index %d for 0x%lx\n", pml4_i, cur_virt);
+                return;
+            }
+            cached_pml4 = pml4_i;
+            cached_pdp_idx = ~0U;
         }
 
-        uint64 *pd = get_next_level(pdp, PDP_IDX(cur_virt), true, user);
-        if (!pd) {
-            printf("[mmu] ERR: failed to traverse PDP index %d for 0x%lx\n", PDP_IDX(cur_virt), cur_virt);
-            return;
+        if (pdp_i != cached_pdp_idx) {
+            pd = get_next_level(pdp, pdp_i, true, user);
+            if (!pd) {
+                printf("[mmu] ERR: failed to traverse PDP index %d for 0x%lx\n", pdp_i, cur_virt);
+                return;
+            }
+            cached_pdp_idx = pdp_i;
         }
 
         //try to map a 2MB huge page
-        bool mapped_huge = false;
         if (pages - i >= 512 && (cur_virt % 0x200000 == 0) && (cur_phys % 0x200000 == 0)) {
-            //if 4K page table already covers this range, free it before overwriting
             uint64 old_pd_entry = pd[PD_IDX(cur_virt)];
             if ((old_pd_entry & AMD64_PTE_PRESENT) && !(old_pd_entry & AMD64_PTE_HUGE)) {
-                //existing 4K page table, free it
                 pmm_free((void *)(old_pd_entry & AMD64_PTE_ADDR_MASK), 1);
             }
 
-            //overwrite with huge-page entry
             uint64 huge_flags = pte_flags | AMD64_PTE_HUGE;
             if (is_wc) {
-                //for huge pages (2MB), PAT bit is bit 12
                 huge_flags |= (1ULL << 12);
-                //make sure PCD/PWT are clear
                 huge_flags &= ~(AMD64_PTE_PCD | AMD64_PTE_PWT);
             }
 
             pd[PD_IDX(cur_virt)] = (cur_phys & AMD64_PTE_ADDR_MASK) | huge_flags;
             i += 512;
-            mapped_huge = true;
+            continue;
         }
 
-        if (!mapped_huge) {
-            //if the PD entry is already a HUGE page we must split/overwrite it to map a 4KB page
-            if (pd[PD_IDX(cur_virt)] & AMD64_PTE_HUGE) {
-                uint64 old_entry = pd[PD_IDX(cur_virt)];
-                uintptr base_phys = old_entry & AMD64_PTE_ADDR_MASK;
-                uint64 flags = old_entry & ~AMD64_PTE_ADDR_MASK & ~AMD64_PTE_HUGE;
-
-                //allocate a new PT
-                void *pt_phys = pmm_alloc(1);
-                if (!pt_phys) {
-                    printf("[mmu] ERR: failed to allocate PT for split\n");
-                    return;
-                }
-                uint64 *pt_virt = (uint64 *)P2V(pt_phys);
-
-                //populate the new PT with 4KB entries
-                for (int j = 0; j < 512; j++) {
-                    pt_virt[j] = (base_phys + (j * 4096)) | flags;
-                }
-
-                //update the PD entry to point to the new PT
-                pd[PD_IDX(cur_virt)] = (uintptr)pt_phys | AMD64_PTE_PRESENT | AMD64_PTE_WRITE | (user ? AMD64_PTE_USER : 0);
-            }
-
-            uint64 *pt = get_next_level(pd, PD_IDX(cur_virt), true, user);
-            if (!pt) {
-                printf("[mmu] ERR: failed to allocate PT for virt 0x%lx\n", cur_virt);
-                return;
-            }
-
-            uint64 leaf_flags = pte_flags;
-            if (is_wc) {
-                //for 4KB pages, PAT bit is bit 7 (AMD64_PTE_PAT)
-                leaf_flags |= AMD64_PTE_PAT;
-                //make sure PCD/PWT are clear
-                leaf_flags &= ~(AMD64_PTE_PCD | AMD64_PTE_PWT);
-            }
-
-            pt[PT_IDX(cur_virt)] = (cur_phys & AMD64_PTE_ADDR_MASK) | leaf_flags;
-            i++;
+        if (!mmu_map_4k_in_pd(pd, cur_virt, cur_phys, pte_flags, is_wc, user)) {
+            return;
         }
+        i++;
     }
 
     if (flush_tlb) {
-        mmu_flush_current_tlb();
+        tlb_flush_range_local(virt, pages);
     }
 
 #ifdef MMU_DEBUG_VERIFY_MAPS
@@ -402,29 +474,109 @@ void mmu_map_range(pagemap_t *map, uintptr virt, uintptr phys, size pages, uint6
 #endif
 }
 
-void mmu_unmap_range(pagemap_t *map, uintptr virt, size pages) {
-    /*debug: log unmapping of kernel heap range
-    if (virt >= KHEAP_VIRT_START && virt < KHEAP_VIRT_END) {
-        // printf("[mmu] unmap virt=0x%lx pages=%zu\n", virt, pages);
-    } */
+void mmu_map_pages(pagemap_t *map, uintptr virt, void *const *phys_pages, size pages, uint64 flags) {
+    if (!map || !phys_pages || pages == 0) return;
 
+    uint64 *pml4 = (uint64 *)P2V(map->top_level);
+    bool is_wc = false;
+    bool user = false;
+    uint64 pte_flags = mmu_flags_to_pte(flags, &is_wc, &user);
+    if (!user && virt >= 0xFFFF800000000000ULL) {
+        pte_flags |= AMD64_PTE_GLOBAL;
+    }
+    bool flush_tlb = mmu_is_current_pagemap(map) || map == mmu_get_kernel_pagemap();
+
+    uint64 leaf_flags = pte_flags;
+    if (is_wc) {
+        leaf_flags |= AMD64_PTE_PAT;
+        leaf_flags &= ~(AMD64_PTE_PCD | AMD64_PTE_PWT);
+    }
+
+    uint32 cached_pml4 = ~0U;
+    uint32 cached_pdp_idx = ~0U;
+    uint32 cached_pd_idx = ~0U;
+    uint64 *pdp = NULL;
+    uint64 *pd = NULL;
+    uint64 *pt = NULL;
+
+    for (size i = 0; i < pages; i++) {
+        uintptr cur_virt = virt + (i * PAGE_SIZE);
+        uintptr cur_phys = (uintptr)phys_pages[i];
+        uint32 pml4_i = PML4_IDX(cur_virt);
+        uint32 pdp_i = PDP_IDX(cur_virt);
+        uint32 pd_i = PD_IDX(cur_virt);
+
+        if (pml4_i != cached_pml4) {
+            pdp = get_next_level(pml4, pml4_i, true, user);
+            if (!pdp) return;
+            cached_pml4 = pml4_i;
+            cached_pdp_idx = ~0U;
+            cached_pd_idx = ~0U;
+        }
+        if (pdp_i != cached_pdp_idx) {
+            pd = get_next_level(pdp, pdp_i, true, user);
+            if (!pd) return;
+            cached_pdp_idx = pdp_i;
+            cached_pd_idx = ~0U;
+        }
+        if (pd_i != cached_pd_idx) {
+            if (pd[pd_i] & AMD64_PTE_HUGE) {
+                if (!mmu_map_4k_in_pd(pd, cur_virt, cur_phys, pte_flags, is_wc, user)) return;
+                pt = get_next_level(pd, pd_i, false, user);
+                cached_pd_idx = pd_i;
+                continue;
+            }
+            pt = get_next_level(pd, pd_i, true, user);
+            if (!pt) return;
+            cached_pd_idx = pd_i;
+        }
+        pt[PT_IDX(cur_virt)] = (cur_phys & AMD64_PTE_ADDR_MASK) | leaf_flags;
+    }
+
+    if (flush_tlb) {
+        tlb_flush_range_local(virt, pages);
+    }
+}
+
+void mmu_unmap_range(pagemap_t *map, uintptr virt, size pages) {
+    if (!map || pages == 0) return;
     uint64 *pml4 = (uint64 *)P2V(map->top_level);
     bool flush_tlb = mmu_is_current_pagemap(map) || map == mmu_get_kernel_pagemap();
 
+    uint32 cached_pml4 = ~0U;
+    uint32 cached_pdp_idx = ~0U;
+    uint32 cached_pd_idx = ~0U;
+    uint64 *pdp = NULL;
+    uint64 *pd = NULL;
+    uint64 *pt = NULL;
+
     for (size i = 0; i < pages; ) {
         uintptr cur_virt = virt + (i * PAGE_SIZE);
+        uint32 pml4_i = PML4_IDX(cur_virt);
+        uint32 pdp_i = PDP_IDX(cur_virt);
+        uint32 pd_i = PD_IDX(cur_virt);
 
-        uint64 *pdp = get_next_level(pml4, PML4_IDX(cur_virt), false, false);
+        if (pml4_i != cached_pml4) {
+            pdp = get_next_level(pml4, pml4_i, false, false);
+            cached_pml4 = pml4_i;
+            cached_pdp_idx = ~0U;
+            cached_pd_idx = ~0U;
+        }
         if (!pdp) { i++; continue; }
 
-        uint64 *pd = get_next_level(pdp, PDP_IDX(cur_virt), false, false);
+        if (pdp_i != cached_pdp_idx) {
+            pd = get_next_level(pdp, pdp_i, false, false);
+            cached_pdp_idx = pdp_i;
+            cached_pd_idx = ~0U;
+        }
         if (!pd) { i++; continue; }
 
-        uint64 pd_entry = pd[PD_IDX(cur_virt)];
+        uint64 pd_entry = pd[pd_i];
         if (pd_entry & AMD64_PTE_HUGE) {
+            cached_pd_idx = ~0U;
             //only fast-path when unmapping a full 2MiB-aligned huge page
             if ((cur_virt & 0x1FFFFF) == 0 && i + 512 <= pages) {
-                pd[PD_IDX(cur_virt)] = 0;
+                pd[pd_i] = 0;
                 i += 512;
             } else {
                 //partial huge page unmap: split into 4K pages first
@@ -436,14 +588,19 @@ void mmu_unmap_range(pagemap_t *map, uintptr virt, size pages) {
                 for (int j = 0; j < 512; j++) {
                     pt_virt[j] = (base_phys + (j * 4096)) | flags;
                 }
-                pd[PD_IDX(cur_virt)] = (uintptr)pt_phys | AMD64_PTE_PRESENT | AMD64_PTE_WRITE
-                                     | (pd_entry & AMD64_PTE_USER);
+                pd[pd_i] = (uintptr)pt_phys | AMD64_PTE_PRESENT | AMD64_PTE_WRITE
+                         | (pd_entry & AMD64_PTE_USER);
                 //now unmap the single page via the new page table
                 pt_virt[PT_IDX(cur_virt)] = 0;
+                pt = pt_virt;
+                cached_pd_idx = pd_i;
                 i++;
             }
         } else {
-            uint64 *pt = get_next_level(pd, PD_IDX(cur_virt), false, false);
+            if (pd_i != cached_pd_idx) {
+                pt = get_next_level(pd, pd_i, false, false);
+                cached_pd_idx = pd_i;
+            }
             if (pt) {
                 pt[PT_IDX(cur_virt)] = 0;
             }
@@ -452,7 +609,7 @@ void mmu_unmap_range(pagemap_t *map, uintptr virt, size pages) {
     }
 
     if (flush_tlb) {
-        mmu_flush_current_tlb();
+        tlb_flush_range_local(virt, pages);
         //cross-CPU shootdown is done by the caller outside kheap_lock
     }
 }
@@ -488,7 +645,25 @@ uintptr mmu_virt_to_phys(pagemap_t *map, uintptr virt) {
 }
 
 void mmu_switch(pagemap_t *map) {
-    __asm__ volatile ("mov %0, %%cr3" :: "r"(map->top_level) : "memory");
+    if (!map) return;
+
+    percpu_t *cpu = percpu_get();
+    if (cpu && cpu->cpu_index < MAX_CPUS) {
+        pagemap_t *old = (pagemap_t *)cpu->active_pagemap;
+        if (old == map && mmu_read_cr3() == map->top_level) {
+            return;
+        }
+        uint64 bit = 1ULL << cpu->cpu_index;
+        if (old && old != map) {
+            __atomic_fetch_and(&old->active_cpus, ~bit, __ATOMIC_ACQ_REL);
+        }
+        __atomic_fetch_or(&map->active_cpus, bit, __ATOMIC_ACQ_REL);
+        cpu->active_pagemap = map;
+    }
+
+    if (mmu_read_cr3() != map->top_level) {
+        __asm__ volatile ("mov %0, %%cr3" :: "r"(map->top_level) : "memory");
+    }
 }
 
 uintptr mmu_kvtop(void *virt) {
@@ -500,15 +675,13 @@ uintptr mmu_kvtop(void *virt) {
 }
 
 pagemap_t *mmu_pagemap_create(void) {
-    //check raw pmm_alloc return because P2V(0) is non-null HHDM_OFFSET
-    void *map_phys = pmm_alloc(1);
-    if (!map_phys) return NULL;
-    pagemap_t *map = (pagemap_t *)P2V(map_phys);
+    pagemap_t *map = (pagemap_t *)kzalloc(sizeof(pagemap_t));
+    if (!map) return NULL;
 
     //allocate PML4
     void *pml4_phys = pmm_alloc(1);
     if (!pml4_phys) {
-        pmm_free(map_phys, 1);
+        kfree(map);
         return NULL;
     }
 
@@ -524,6 +697,7 @@ pagemap_t *mmu_pagemap_create(void) {
     }
 
     map->top_level = (uintptr)pml4_phys;
+    map->active_cpus = 0;
     return map;
 }
 
@@ -568,5 +742,5 @@ void mmu_pagemap_destroy(pagemap_t *map) {
     pmm_free((void *)map->top_level, 1);
 
     //free pagemap structure
-    pmm_free((void *)V2P(map), 1);
+    kfree(map);
 }

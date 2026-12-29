@@ -16,6 +16,7 @@ char *strdup(const char *s);
 
 void *memset(void *s, int c, size n);
 void *memcpy(void *dest, const void *src, size n);
+void *memcpy_mmio(void *dest, const void *src, size n);
 void *memmove(void *dest, const void *src, size n);
 int memcmp(const void *s1, const void *s2, size n);
 

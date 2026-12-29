@@ -36,7 +36,9 @@ int proc_post_event(process_t *proc, uint32 event) {
     if (!proc || event >= PROC_EVENT_COUNT) return -1;
 
     irq_state_t flags = spinlock_irq_acquire(&proc->event_lock);
-    proc->pending_events |= PROC_EVENT_BIT(event);
+    __atomic_store_n(&proc->pending_events,
+                     proc->pending_events | PROC_EVENT_BIT(event),
+                     __ATOMIC_RELEASE);
     spinlock_irq_release(&proc->event_lock, flags);
 
     if (event == PROC_EVENT_TERMINATE || event == PROC_EVENT_INTERRUPT) {
@@ -84,6 +86,16 @@ static int proc_deliver_pending_to_ctx(thread_t *thread, arch_context_t *ctx, ui
 
     if (!thread || !thread->process || !ctx) return 0;
     if ((ctx->cs & 3) != 3) return 0;
+
+    proc = thread->process;
+
+    //lockless fast-path check before taking thread->lock and proc->event_lock
+    proc_event_mask_t fast_pending = __atomic_load_n(&proc->pending_events, __ATOMIC_RELAXED);
+    if ((fast_pending & PROC_EVENT_MASK_ALL) == 0) return 0;
+    if (__atomic_load_n(&thread->in_event_handler, __ATOMIC_RELAXED)) return 0;
+    proc_event_mask_t fast_blocked = __atomic_load_n(&thread->blocked_events, __ATOMIC_RELAXED);
+    if ((fast_pending & ~fast_blocked & PROC_EVENT_MASK_ALL) == 0) return 0;
+
     irq_state_t thread_flags = spinlock_irq_acquire(&thread->lock);
     if (thread->in_event_handler) {
         spinlock_irq_release(&thread->lock, thread_flags);
@@ -92,8 +104,6 @@ static int proc_deliver_pending_to_ctx(thread_t *thread, arch_context_t *ctx, ui
     proc_event_mask_t blocked = thread->blocked_events;
     spinlock_irq_release(&thread->lock, thread_flags);
 
-    proc = thread->process;
-
     irq_state_t event_flags = spinlock_irq_acquire(&proc->event_lock);
     deliverable = proc->pending_events & ~blocked & PROC_EVENT_MASK_ALL;
     for (event = 0; event < PROC_EVENT_COUNT; event++) {
@@ -101,7 +111,9 @@ static int proc_deliver_pending_to_ctx(thread_t *thread, arch_context_t *ctx, ui
             action = proc->event_actions[event];
             //claim the bit while still under event_lock so this pass either
             //owns the default action or owns the userspace delivery
-            proc->pending_events &= ~PROC_EVENT_BIT(event);
+            __atomic_store_n(&proc->pending_events,
+                             proc->pending_events & ~PROC_EVENT_BIT(event),
+                             __ATOMIC_RELEASE);
             found = 1;
             break;
         }
@@ -128,6 +140,10 @@ static int proc_deliver_pending_to_ctx(thread_t *thread, arch_context_t *ctx, ui
     thread->event_returning = 0;
     thread->event_restore_slot = restore_slot;
 
+    //skip the 128-byte SysV red zone and align RSP to 16n-8 for C entry
+    if (ctx->rsp > 128 + 16) {
+        ctx->rsp = ((ctx->rsp - 128ULL) & ~0xFULL) - 8ULL;
+    }
     ctx->rip = action.entry;
     ctx->rdi = event;
     ctx->rax = 0;
@@ -137,6 +153,30 @@ static int proc_deliver_pending_to_ctx(thread_t *thread, arch_context_t *ctx, ui
 
 int proc_deliver_pending(thread_t *thread) {
     return proc_deliver_pending_to_ctx(thread, &thread->context, EVENT_RESTORE_KERNEL_CTX);
+}
+
+int proc_prepare_fast_syscall_return(thread_t *thread) {
+    //drain a bounded amount of deferred kernel work on the local CPU
+    bottom_half_run_budget(16);
+
+    if (!thread) return 0;
+    if (__atomic_load_n(&thread->event_returning, __ATOMIC_RELAXED)) {
+        return 2;
+    }
+
+    process_t *proc = thread->process;
+    if (proc) {
+        proc_event_mask_t pending = __atomic_load_n(&proc->pending_events, __ATOMIC_RELAXED);
+        if ((pending & PROC_EVENT_MASK_ALL) != 0 &&
+            !__atomic_load_n(&thread->in_event_handler, __ATOMIC_RELAXED)) {
+            proc_event_mask_t blocked = __atomic_load_n(&thread->blocked_events, __ATOMIC_RELAXED);
+            if ((pending & ~blocked & PROC_EVENT_MASK_ALL) != 0) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
 }
 
 void proc_prepare_syscall_return(thread_t *thread, intptr retval) {
@@ -172,6 +212,10 @@ int proc_current_should_abort_blocking(void) {
     //blocking syscalls poll this so console interrupts are not delayed until
     //a DNS/TCP timeout or some other long wait naturally finishes
     abort_mask = PROC_EVENT_BIT(PROC_EVENT_TERMINATE) | PROC_EVENT_BIT(PROC_EVENT_INTERRUPT);
+
+    if ((__atomic_load_n(&proc->pending_events, __ATOMIC_RELAXED) & abort_mask) == 0) {
+        return 0;
+    }
 
     irq_state_t thread_flags = spinlock_irq_acquire(&thread->lock);
     proc_event_mask_t blocked = thread->blocked_events;

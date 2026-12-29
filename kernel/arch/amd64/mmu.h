@@ -44,6 +44,7 @@
 
 typedef struct pagemap {
     uintptr top_level; //physical address of PML4
+    volatile uint64 active_cpus; //bitmask of CPUs currently using this pagemap
 } pagemap_t;
 
 //helpers to get indices
@@ -54,7 +55,9 @@ typedef struct pagemap {
 
 //MI mmu interface
 void mmu_init(void);
+void mmu_init_ap(void);
 void mmu_map_range(pagemap_t *map, uintptr virt, uintptr phys, size pages, uint64 flags);
+void mmu_map_pages(pagemap_t *map, uintptr virt, void *const *phys_pages, size pages, uint64 flags);
 void mmu_unmap_range(pagemap_t *map, uintptr virt, size pages);
 uintptr mmu_virt_to_phys(pagemap_t *map, uintptr virt);
 void mmu_switch(pagemap_t *map);

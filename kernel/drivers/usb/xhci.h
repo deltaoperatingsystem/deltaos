@@ -3,6 +3,7 @@
 
 #include <arch/types.h>
 #include <drivers/pci.h>
+#include <drivers/hid.h>
 #include <proc/wait.h>
 #include <lib/spinlock.h>
 
@@ -224,10 +225,11 @@
 
 //max devices / endpoints supported by this driver
 #define XHCI_MAX_SLOTS          32
-#define XHCI_MAX_EP             4       //EP0 + up to 3 additional endpoints per device
+#define XHCI_MAX_EP             DCI_MAX //support full DCI range 1..31 (EP0..EP15 IN/OUT)
+#define XHCI_MAX_HID_EPS        4       //max HID interrupt IN endpoints per device
 
-//max HID events to defer per interrupt (mouse + keyboard = 2 devices at most)
-#define HID_PENDING_MAX         8
+//max HID events to defer per interrupt batch
+#define HID_PENDING_MAX         16
 
 //controller quirks
 #define XHCI_QUIRK_PORT_POLLING_RECOVER    (1ULL << 0)
@@ -265,10 +267,10 @@
 
 //deferred HID report - filled inside evt_lock, processed outside it
 typedef struct {
-    uint8       proto;          //HID_PROTO_KEYBOARD or _MOUSE
     uint8       slot;           //slot ID (to re-arm the interrupt TRB)
+    uint8       hid_idx;        //index in dev->hid_eps[]
     uint16      len;            //actual report length
-    uint8       data[64];       //copy of the report (boot protocol max is 8, generous)
+    uint8       data[64];       //copy of the report
 } hid_pending_t;
 
 //data structures
@@ -309,6 +311,23 @@ typedef struct {
     uint8       pcs;        //producer cycle state bit
 } xhci_ring_t;
 
+//per-HID interrupt IN endpoint state
+typedef struct {
+    bool               active;
+    uint8              proto;       //USB_HID_PROTO_KEYBOARD / _MOUSE / 0
+    uint8              iface;       //interface number
+    uint8              iface_sub;   //interface subclass
+    uint8              ep_dci;      //DCI of the HID interrupt IN endpoint
+    uint16             ep_mps;      //max packet size of that endpoint
+    uint8              interval;    //bInterval from endpoint descriptor
+    uint16             report_desc_len;
+    bool               intr_queued; //true while one interrupt-IN TRB is armed
+    bool               recovering;  //true while endpoint reset/requeue is in progress
+    void              *buf_phys;    //DMA buffer physical address
+    void              *buf;         //DMA buffer virtual address
+    hid_device_state_t state;       //parsed layout and report tracking
+} xhci_hid_ep_t;
+
 //per-device/slot state
 typedef struct {
     bool        in_use;
@@ -326,23 +345,15 @@ typedef struct {
     bool        ep_ring_ok[XHCI_MAX_EP];
 
     //synchronisation for synchronous control transfers
+    wait_queue_t ctrl_wq;
     volatile int ctrl_done;     //set to 1 by event handler when complete
     int          ctrl_cc;       //completion code
     uint32       ctrl_residual; //residual bytes from event TRB status
 
-    //HID device info (filled during enumeration)
-    bool        is_hid;
-    uint8       hid_proto;      //USB_HID_PROTO_KEYBOARD or _MOUSE
-    uint8       hid_ep_dci;     //DCI of the HID interrupt IN endpoint
-    uint16      hid_ep_mps;     //max packet size of that endpoint
-    uint8       hid_interval;   //bInterval from endpoint descriptor
-    uint8       hid_iface;      //interface number
-    bool        hid_intr_queued; //true while one interrupt-IN TRB is armed
-    bool        hid_recovering; //true while endpoint reset/requeue is in progress
-
-    //DMA buffer for interrupt transfer data
-    void       *hid_buf_phys;
-    void       *hid_buf;
+    //HID endpoints (up to XHCI_MAX_HID_EPS interrupt IN endpoints per device)
+    bool          is_hid;
+    xhci_hid_ep_t hid_eps[XHCI_MAX_HID_EPS];
+    uint8         hid_ep_count;
 
     bool        disable_in_progress;
 } xhci_device_t;
@@ -376,7 +387,8 @@ typedef struct {
     xhci_ring_t    cmd_ring;
     spinlock_irq_t cmd_lock;    //serialises command submission
 
-    //command completion (updated by event handler, polled or slept on)
+    //command completion (updated by event handler, woken via cmd_wq)
+    wait_queue_t   cmd_wq;
     volatile int   cmd_done;
     int            cmd_cc;      //completion code of last command
     uint32         cmd_slot;    //slot ID returned by Enable Slot
@@ -390,6 +402,7 @@ typedef struct {
     uint32             evt_deq;      //consumer index into evt_ring
     uint8              evt_ccs;      //consumer cycle state (starts at 1)
     spinlock_irq_t     evt_lock;     //serialises event ring drain/ack across CPUs
+    volatile uint64    irq_count;    //number of hardware interrupts observed on this controller
     bool               hid_recovery_needed; //set when HC reports lost/full event ring
     bool               event_polling;       //drain event ring from a thread when MSI is unusable
 
