@@ -11,7 +11,7 @@
 //per-CPU state structure to prevent symbol overlap and ensure contiguous allocation
 typedef struct {
     uint32 num_cpus;
-    percpu_t array[MAX_CPUS];
+    percpu_t array[MAX_CPUS] __attribute__((aligned(64)));
 } percpu_state_t;
 
 static percpu_state_t percpu_state = {0};
@@ -27,12 +27,6 @@ uint32 arch_cpu_index(void) {
         return 0;
     }
     return cpu->cpu_index;
-}
-
-percpu_t *percpu_get(void) {
-    percpu_t *cpu;
-    __asm__ volatile ("mov %%gs:%c1, %0" : "=r"(cpu) : "i"(PERCPU_SELF));
-    return cpu;
 }
 
 percpu_t *percpu_get_by_index(uint32 index) {
